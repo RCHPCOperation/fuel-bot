@@ -405,12 +405,18 @@ def main():
         )
     scheduler.start()
 
-    app.run_polling(
-    drop_pending_updates=True,
-    allowed_updates=Update.ALL_TYPES,
-    stop_signals=[signal.SIGINT, signal.SIGTERM],
-    close_loop=False
-    )
+    import asyncio
+    async def run():
+        async with app:
+            await app.bot.delete_webhook(drop_pending_updates=True)
+            await app.start()
+            await app.updater.start_polling(
+                drop_pending_updates=True,
+                allowed_updates=Update.ALL_TYPES
+            )
+            await asyncio.Event().wait()
+
+    asyncio.run(run())
 
 if __name__ == '__main__':
-    main()
+    asyncio.run(run())
