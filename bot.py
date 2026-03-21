@@ -7,7 +7,7 @@ import re
 import json
 import io
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import google.generativeai as genai
 from telegram import Update
@@ -72,17 +72,9 @@ def get_model():
 model = get_model()
 
 # ─── Data Files ──────────────────────────────────────────────────────────────
+# NOTE: All data kept permanently — never deleted, only filtered by date
 DATA_FILE         = "/tmp/slips_data.json"
 NAME_MAPPING_FILE = "/tmp/name_mappings.json"
-
-# ─── Hindi to English transliteration map ────────────────────────────────────
-HINDI_WORD_MAP = {
-    'आज': datetime.now().strftime('%d-%m-%Y'),
-    'aaj': datetime.now().strftime('%d-%m-%Y'),
-    'today': datetime.now().strftime('%d-%m-%Y'),
-    'TODAY': datetime.now().strftime('%d-%m-%Y'),
-    'Today': datetime.now().strftime('%d-%m-%Y'),
-}
 
 # ─── Data Helpers ────────────────────────────────────────────────────────────
 def load_data():
@@ -105,8 +97,19 @@ def save_name_mappings(mappings):
     with open(NAME_MAPPING_FILE, 'w', encoding='utf-8') as f:
         json.dump(mappings, f, ensure_ascii=False, indent=2)
 
+def filter_data_by_date(data, from_date: datetime, to_date: datetime):
+    """Filter slips between from_date and to_date (inclusive) by timestamp."""
+    filtered = []
+    for e in data:
+        try:
+            ts = datetime.fromisoformat(e.get('timestamp', ''))
+            if from_date <= ts <= to_date:
+                filtered.append(e)
+        except Exception:
+            continue
+    return filtered
+
 def transliterate_hindi_name(name: str) -> str:
-    """Basic Hindi to Roman transliteration for common names."""
     hindi_to_roman = {
         'अ': 'a', 'आ': 'aa', 'इ': 'i', 'ई': 'ee', 'उ': 'u', 'ऊ': 'oo',
         'ए': 'e', 'ऐ': 'ai', 'ओ': 'o', 'औ': 'au',
@@ -120,8 +123,7 @@ def transliterate_hindi_name(name: str) -> str:
         'क्ष': 'ksh', 'त्र': 'tr', 'ज्ञ': 'gya',
         'ा': 'a', 'ि': 'i', 'ी': 'ee', 'ु': 'u', 'ू': 'oo',
         'े': 'e', 'ै': 'ai', 'ो': 'o', 'ौ': 'au',
-        'ं': 'n', 'ः': 'h', '्': '', 'ँ': 'n',
-        'ृ': 'ri',
+        'ं': 'n', 'ः': 'h', '्': '', 'ँ': 'n', 'ृ': 'ri',
         '०': '0', '१': '1', '२': '2', '३': '3', '४': '4',
         '५': '5', '६': '6', '७': '7', '८': '8', '९': '9',
     }
@@ -131,17 +133,12 @@ def transliterate_hindi_name(name: str) -> str:
     return result.strip()
 
 def normalize_date(date_str: str) -> str:
-    """Convert any date reference to DD-MM-YYYY format."""
     if not date_str:
         return datetime.now().strftime('%d-%m-%Y')
-    
-    # Replace Hindi/English today references
     today = datetime.now().strftime('%d-%m-%Y')
     today_words = ['आज', 'aaj', 'today', 'TODAY', 'Today', 'N/A', 'na', 'NA']
     if date_str.strip() in today_words:
         return today
-
-    # Try to parse common date formats
     formats = [
         '%d-%m-%Y', '%d/%m/%Y', '%Y-%m-%d',
         '%d-%m-%y', '%d/%m/%y',
@@ -152,15 +149,12 @@ def normalize_date(date_str: str) -> str:
             return datetime.strptime(date_str.strip(), fmt).strftime('%d-%m-%Y')
         except ValueError:
             continue
-    return date_str  # return as-is if can't parse
+    return date_str
 
 def normalize_name(raw_name, mappings):
     if not raw_name or raw_name.strip().lower() in ('none', 'unknown', 'n/a', ''):
         return "N/A"
-
     raw_name = raw_name.strip()
-
-    # Remove noise words
     noise_words = [
         'village', 'gram', 'nagar', 'mohalla', 'ward',
         'gali', 'road', 'near', 'wala', 'wali',
@@ -175,32 +169,20 @@ def normalize_name(raw_name, mappings):
             '', clean_name, flags=re.IGNORECASE
         ).strip()
     clean_name = ' '.join(clean_name.split())
-
-    # Transliterate Hindi to English
     is_hindi = any('\u0900' <= c <= '\u097F' for c in clean_name)
     if is_hindi:
         clean_name = transliterate_hindi_name(clean_name)
-
-    # Title case
     clean_name = clean_name.title().strip()
-
     if not clean_name:
         return "N/A"
-
-    logger.info(f"Normalizing: '{raw_name}' → cleaned: '{clean_name}'")
-
-    # Exact match
+    logger.info(f"Normalizing: '{raw_name}' → '{clean_name}'")
     if clean_name in mappings:
         return mappings[clean_name]
-
-    # Case-insensitive exact match
     for existing in mappings:
         if existing.lower() == clean_name.lower():
             mappings[clean_name] = mappings[existing]
             save_name_mappings(mappings)
             return mappings[existing]
-
-    # Fuzzy match
     canonical_names = list(set(mappings.values()))
     if canonical_names:
         match1 = process.extractOne(
@@ -209,24 +191,19 @@ def normalize_name(raw_name, mappings):
         match2 = process.extractOne(
             clean_name, canonical_names, scorer=fuzz.partial_ratio
         )
-        best_match = None
-        best_score = 0
+        best_match, best_score = None, 0
         if match1 and match1[1] > best_score:
             best_match, best_score = match1[0], match1[1]
         if match2 and match2[1] > best_score:
             best_match, best_score = match2[0], match2[1]
-
         if best_match and best_score >= 75:
             logger.info(f"Fuzzy matched '{clean_name}' → '{best_match}' ({best_score}%)")
             mappings[raw_name]   = best_match
             mappings[clean_name] = best_match
             save_name_mappings(mappings)
             return best_match
-
-    # New unique name
     mappings[clean_name] = clean_name
     save_name_mappings(mappings)
-    logger.info(f"New name added: '{clean_name}'")
     return clean_name
 
 # ─── Gemini Image Reader ─────────────────────────────────────────────────────
@@ -239,9 +216,7 @@ async def read_slip_with_gemini(image_bytes: bytes):
         buf = io.BytesIO()
         img.save(buf, format='JPEG', quality=95)
         image_data = base64.standard_b64encode(buf.getvalue()).decode('utf-8')
-
         today = datetime.now().strftime('%d-%m-%Y')
-
         prompt = f"""You are an AI reading a fuel station slip from India.
 The slip may be handwritten, printed, or a photo of a note.
 It may be in Hindi, English, or mixed language.
@@ -256,29 +231,26 @@ Read ALL text in the image carefully and extract these 7 fields:
                If not found write: N/A
 
 2. AMOUNT    - Money amount in rupees, numbers only, no symbols.
-               Example: 1200
                If not found write: N/A
 
 3. VOLUME    - Fuel volume in litres, numbers only.
                If this is a payment slip (no fuel given), write: N/A
-               Example: 10.5
                If not found write: N/A
 
 4. DATE      - Date of transaction in DD-MM-YYYY format.
-               If slip says today/aaj/आज, write today's date: {today}
-               If not found write today's date: {today}
+               If slip says today/aaj/आज, write: {today}
+               If not found write: {today}
 
-5. TYPE      - Transaction type:
-               Write CREDIT if customer took fuel on credit (उधार/loan/credit)
-               Write DEBIT if customer is paying back (जमा/payment/paid/debit)
+5. TYPE      - Write CREDIT if customer took fuel on credit (उधार/loan)
+               Write DEBIT if customer is paying back (जमा/payment/paid)
 
-6. ISLAND    - Island or pump number (1, 2, 3, or 4).
+6. ISLAND    - Island or pump number (1/2/3/4).
                If not visible write: N/A
 
 7. EMPLOYEE  - Employee name in English who wrote the slip.
                If not visible write: N/A
 
-Reply STRICTLY in this exact format with no extra text or explanation:
+Reply STRICTLY in this exact format only:
 NAME: <value>
 AMOUNT: <value>
 VOLUME: <value>
@@ -305,50 +277,37 @@ def parse_gemini_response(text):
     result = {
         "name": "N/A", "amount": "N/A", "volume": "N/A",
         "date": datetime.now().strftime('%d-%m-%Y'),
-        "type": "CREDIT",
-        "island": "N/A", "employee": "N/A"
+        "type": "CREDIT", "island": "N/A", "employee": "N/A"
     }
     if not text:
         return result
-
     for line in text.strip().split('\n'):
         if ':' not in line:
             continue
         key, _, value = line.partition(':')
-        key   = key.strip().upper()
-        value = value.strip()
-
-        # Skip empty or placeholder values
+        key, value = key.strip().upper(), value.strip()
         if not value or value.upper() in ('NONE', 'NULL', ''):
             continue
-
-        if 'NAME' in key:
+        if 'NAME'     in key:
             result['name'] = value if value.upper() != 'N/A' else 'N/A'
-
         elif 'AMOUNT' in key:
             nums = re.findall(r'[\d.]+', value)
             result['amount'] = float(nums[0]) if nums else 'N/A'
-
         elif 'VOLUME' in key:
             if value.upper() == 'N/A':
                 result['volume'] = 'N/A'
             else:
                 nums = re.findall(r'[\d.]+', value)
                 result['volume'] = float(nums[0]) if nums else 'N/A'
-
-        elif 'DATE' in key:
+        elif 'DATE'     in key:
             result['date'] = normalize_date(value)
-
-        elif 'TYPE' in key:
+        elif 'TYPE'     in key:
             result['type'] = 'CREDIT' if 'CREDIT' in value.upper() else 'DEBIT'
-
-        elif 'ISLAND' in key:
+        elif 'ISLAND'   in key:
             nums = re.findall(r'\d+', value)
             result['island'] = nums[0] if nums else 'N/A'
-
         elif 'EMPLOYEE' in key:
             result['employee'] = value if value.upper() != 'N/A' else 'N/A'
-
     return result
 
 # ─── Photo Handler ───────────────────────────────────────────────────────────
@@ -356,25 +315,19 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     sender  = update.effective_user.first_name or "N/A"
     logger.info(f"Photo from {sender} in chat {chat_id}")
-
     if not GROUP_CHAT_ID:
         await update.message.reply_text(
-            f"ℹ️ Add this to Railway Variables:\n"
-            f"GROUP_CHAT_ID = {chat_id}"
+            f"ℹ️ Add this to Railway Variables:\nGROUP_CHAT_ID = {chat_id}"
         )
-
     try:
         photo      = update.message.photo[-1]
         photo_file = await context.bot.get_file(photo.file_id)
         img_bytes  = await photo_file.download_as_bytearray()
-
         await update.message.reply_text("📖 Reading slip... please wait!")
-
         gemini_text     = await read_slip_with_gemini(bytes(img_bytes))
         parsed          = parse_gemini_response(gemini_text)
         mappings        = load_name_mappings()
         normalized_name = normalize_name(parsed['name'], mappings)
-
         entry = {
             "timestamp":       datetime.now().isoformat(),
             "sender":          sender,
@@ -391,11 +344,9 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         data = load_data()
         data.append(entry)
         save_data(data)
-
         type_label   = "🔴 LOANED" if parsed['type'] == 'CREDIT' else "🟢 PAID"
         volume_label = "N/A" if parsed['volume'] == 'N/A' else f"{parsed['volume']} L"
-        amount_label = f"₹{parsed['amount']}" if parsed['amount'] != 'N/A' else 'N/A'
-
+        amount_label = f"Rs {parsed['amount']}" if parsed['amount'] != 'N/A' else 'N/A'
         await update.message.reply_text(
             f"✅ Slip recorded!\n\n"
             f"👤 Name: {normalized_name}\n"
@@ -404,9 +355,9 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"📅 Date: {parsed['date']}\n"
             f"📊 Type: {type_label}\n"
             f"🏝️ Island: {parsed['island']}\n"
-            f"👷 Employee: {parsed['employee']}"
+            f"👷 Employee: {parsed['employee']}\n"
+            f"🕐 Recorded at: {datetime.now().strftime('%d-%m-%Y %H:%M')}"
         )
-
     except Exception as e:
         logger.error(f"Photo handler error: {e}")
         await update.message.reply_text(
@@ -414,35 +365,35 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 # ─── Excel Generator ─────────────────────────────────────────────────────────
-async def generate_daily_excel(bot, chat_id):
+async def generate_excel(bot, chat_id, data, title, period_label):
+    """Generate and send Excel report for given data slice."""
     try:
-        data = load_data()
         if not data:
             await bot.send_message(
                 chat_id=chat_id,
-                text="📊 No slips recorded today."
+                text=f"📊 No slips found for {period_label}."
             )
             return
 
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "Daily Report"
+        wb  = openpyxl.Workbook()
+        ws  = wb.active
+        ws.title = "Slip Details"
 
         hdr_fill = PatternFill("solid", fgColor="1F4E79")
-        hdr_font = Font(color="FFFFFF", bold=True, size=12)
+        hdr_font = Font(color="FFFFFF", bold=True, size=11)
         ctr      = Alignment(horizontal='center', wrap_text=True)
 
         headers = [
             "#", "Customer Name", "Raw Name",
-            "Amount (Rs)", "Volume (L)", "Date",
+            "Amount (Rs)", "Volume (L)", "Slip Date",
             "Transaction", "Island", "Employee",
-            "Recorded By", "Time"
+            "Recorded By", "Recorded At"
         ]
         for col, h in enumerate(headers, 1):
             c = ws.cell(row=1, column=col, value=h)
             c.fill, c.font, c.alignment = hdr_fill, hdr_font, ctr
 
-        # Customer summary dict
+        # Build summary
         summary = {}
         for e in data:
             n = e.get('normalized_name', 'N/A')
@@ -461,20 +412,20 @@ async def generate_daily_excel(bot, chat_id):
             fill        = PatternFill("solid", fgColor=color)
             trans_label = 'LOANED' if t == 'CREDIT' else 'PAID'
             volume_val  = 'N/A' if t == 'DEBIT' else e.get('volume', 'N/A')
-            amt_val     = e.get('amount', 'N/A')
+            ts          = (e.get('timestamp') or '')[:16].replace('T', ' ')
 
             for col, val in enumerate([
                 i - 1,
                 e.get('normalized_name', 'N/A'),
                 e.get('raw_name', 'N/A'),
-                amt_val,
+                e.get('amount', 'N/A'),
                 volume_val,
                 e.get('date', 'N/A'),
                 trans_label,
                 e.get('island', 'N/A'),
                 e.get('employee', 'N/A'),
                 e.get('sender', 'N/A'),
-                (e.get('timestamp') or '')[:16].replace('T', ' '),
+                ts,
             ], 1):
                 c           = ws.cell(row=i, column=col, value=val)
                 c.fill      = fill
@@ -494,27 +445,23 @@ async def generate_daily_excel(bot, chat_id):
 
         for i, (name, amt) in enumerate(summary.items(), 2):
             outstanding = amt['loaned'] - amt['paid']
-            status      = "CLEARED" if outstanding == 0 else f"DUE Rs{outstanding:.0f}"
-
-            ws2.cell(row=i, column=1, value=name).alignment = ctr
-            ws2.cell(row=i, column=2, value=amt['loaned']).alignment = ctr
-            ws2.cell(row=i, column=3, value=amt['paid']).alignment = ctr
-
-            c_out       = ws2.cell(row=i, column=4, value=outstanding)
+            status      = "CLEARED" if outstanding == 0 else f"DUE Rs {outstanding:.0f}"
+            ws2.cell(row=i, column=1, value=name).alignment          = ctr
+            ws2.cell(row=i, column=2, value=amt['loaned']).alignment  = ctr
+            ws2.cell(row=i, column=3, value=amt['paid']).alignment    = ctr
+            c_out           = ws2.cell(row=i, column=4, value=outstanding)
             c_out.alignment = ctr
-            c_out.fill  = PatternFill(
-                "solid",
-                fgColor="FFE6E6" if outstanding > 0 else "E6FFE6"
+            c_out.fill      = PatternFill(
+                "solid", fgColor="FFE6E6" if outstanding > 0 else "E6FFE6"
             )
-
-            c_status        = ws2.cell(row=i, column=5, value=status)
-            c_status.alignment = ctr
-            c_status.font   = Font(
+            c_st            = ws2.cell(row=i, column=5, value=status)
+            c_st.alignment  = ctr
+            c_st.font       = Font(
                 bold=True,
                 color="CC0000" if outstanding > 0 else "006600"
             )
 
-        # Auto column width
+        # Auto width
         for sheet in [ws, ws2]:
             for col in sheet.columns:
                 w = max((len(str(c.value or '')) for c in col), default=10)
@@ -522,7 +469,9 @@ async def generate_daily_excel(bot, chat_id):
                     col[0].column_letter
                 ].width = min(w + 4, 40)
 
-        filename = f"RCHPC_Report_{datetime.now().strftime('%d%m%Y_%H%M')}.xlsx"
+        filename = (
+            f"RCHPC_{title}_{datetime.now().strftime('%d%m%Y_%H%M')}.xlsx"
+        )
         wb.save(f"/tmp/{filename}")
 
         with open(f"/tmp/{filename}", 'rb') as f:
@@ -531,40 +480,111 @@ async def generate_daily_excel(bot, chat_id):
                 document=f,
                 filename=filename,
                 caption=(
-                    f"📊 RCHPC Daily Report\n"
-                    f"📅 {datetime.now().strftime('%d %b %Y')}\n"
-                    f"✅ {len(data)} slips processed\n"
+                    f"📊 RCHPC Report — {period_label}\n"
+                    f"🕐 Generated: {datetime.now().strftime('%d-%m-%Y %H:%M')}\n"
+                    f"✅ {len(data)} slips\n"
                     f"👥 {len(summary)} unique customers"
                 )
             )
-        save_data([])
-        logger.info("Daily report sent and data cleared.")
+        logger.info(f"Report sent: {filename}")
 
     except Exception as e:
         logger.error(f"Excel error: {e}")
+        await bot.send_message(chat_id=chat_id, text="❌ Error generating report.")
 
 # ─── Text Handler ─────────────────────────────────────────────────────────────
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
-    text    = (update.message.text or '').lower().strip()
+    text    = (update.message.text or '').strip()
+    cmd     = text.lower()
 
-    if text == '/report':
-        await generate_daily_excel(context.bot, chat_id)
-    elif text == '/status':
+    # /status
+    if cmd == '/status':
         data = load_data()
+        today_start = datetime.now().replace(hour=0, minute=0, second=0)
+        today_end   = datetime.now().replace(hour=23, minute=59, second=59)
+        today_data  = filter_data_by_date(data, today_start, today_end)
         await update.message.reply_text(
             f"📊 RCHPC Bot Status\n"
             f"✅ Running fine\n"
-            f"📝 Slips today: {len(data)}\n"
+            f"📝 Slips today: {len(today_data)}\n"
+            f"📦 Total slips stored: {len(data)}\n"
             f"🕕 Auto report at: 6:00 PM\n"
-            f"📅 Date: {datetime.now().strftime('%d-%m-%Y')}\n"
+            f"📅 Today: {datetime.now().strftime('%d-%m-%Y')}\n"
+            f"🕐 Time: {datetime.now().strftime('%H:%M')}\n"
             f"💬 Chat ID: {chat_id}"
         )
+        return
+
+    # /report — today
+    if cmd == '/report':
+        data        = load_data()
+        today_start = datetime.now().replace(hour=0, minute=0, second=0)
+        today_end   = datetime.now().replace(hour=23, minute=59, second=59)
+        today_data  = filter_data_by_date(data, today_start, today_end)
+        period      = f"Today {datetime.now().strftime('%d-%m-%Y')}"
+        await generate_excel(context.bot, chat_id, today_data, "Today", period)
+        return
+
+    # /report7 — last 7 days
+    if cmd == '/report7':
+        data       = load_data()
+        end        = datetime.now()
+        start      = end - timedelta(days=7)
+        slices     = filter_data_by_date(data, start, end)
+        period     = (
+            f"{start.strftime('%d-%m-%Y')} to {end.strftime('%d-%m-%Y')}"
+        )
+        await generate_excel(context.bot, chat_id, slices, "Last7Days", period)
+        return
+
+    # /report DD-MM-YYYY  or  /report DD-MM-YYYY DD-MM-YYYY
+    if cmd.startswith('/report '):
+        parts = text.split()
+        try:
+            if len(parts) == 2:
+                # Single date
+                date_from = datetime.strptime(parts[1], '%d-%m-%Y')
+                date_to   = date_from.replace(hour=23, minute=59, second=59)
+                period    = f"{parts[1]}"
+                title     = parts[1].replace('-', '')
+            elif len(parts) == 3:
+                # Date range
+                date_from = datetime.strptime(parts[1], '%d-%m-%Y')
+                date_to   = datetime.strptime(parts[2], '%d-%m-%Y').replace(
+                    hour=23, minute=59, second=59
+                )
+                period    = f"{parts[1]} to {parts[2]}"
+                title     = f"{parts[1].replace('-','')}_{parts[2].replace('-','')}"
+            else:
+                raise ValueError("Wrong format")
+
+            data   = load_data()
+            slices = filter_data_by_date(data, date_from, date_to)
+            await generate_excel(context.bot, chat_id, slices, title, period)
+
+        except ValueError:
+            await update.message.reply_text(
+                "❌ Wrong format. Use:\n"
+                "/report → today\n"
+                "/report7 → last 7 days\n"
+                "/report 21-03-2026 → specific date\n"
+                "/report 21-03-2026 25-03-2026 → date range"
+            )
+        return
+
+async def daily_auto_report(bot, chat_id):
+    """Called automatically at 6 PM every day."""
+    data        = load_data()
+    today_start = datetime.now().replace(hour=0, minute=0, second=0)
+    today_end   = datetime.now().replace(hour=23, minute=59, second=59)
+    today_data  = filter_data_by_date(data, today_start, today_end)
+    period      = f"Today {datetime.now().strftime('%d-%m-%Y')}"
+    await generate_excel(bot, chat_id, today_data, "AutoReport", period)
 
 # ─── Main ─────────────────────────────────────────────────────────────────────
 def main():
     logger.info("🚀 Starting RCHPC Bot...")
-
     app = (
         Application.builder()
         .token(TELEGRAM_BOT_TOKEN)
@@ -574,14 +594,13 @@ def main():
         .pool_timeout(30)
         .build()
     )
-
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT, handle_text))
 
     scheduler = AsyncIOScheduler()
     if GROUP_CHAT_ID:
         scheduler.add_job(
-            generate_daily_excel,
+            daily_auto_report,
             'cron',
             hour=18,
             minute=0,
