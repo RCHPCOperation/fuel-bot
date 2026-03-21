@@ -75,7 +75,10 @@ def normalize_name(raw_name, mappings):
 
 async def read_slip_with_gemini(image_bytes):
     try:
-        image = Image.open(io.BytesIO(image_bytes))
+        # Convert image to base64 for Gemini
+        import base64
+        image_data = base64.standard_b64encode(image_bytes).decode('utf-8')
+        
         prompt = """You are reading a fuel station slip. This could be:
 - A handwritten paper slip
 - A screenshot of text
@@ -98,7 +101,14 @@ VOLUME: <number only>
 DATE: <date>
 TYPE: <CREDIT or DEBIT>"""
 
-        response = model.generate_content([prompt, image])
+        response = model.generate_content([
+            prompt,
+            {
+                "mime_type": "image/jpeg",
+                "data": image_data
+            }
+        ])
+        logger.info(f"Gemini response: {response.text}")
         return response.text
     except Exception as e:
         logger.error(f"Gemini error: {e}")
