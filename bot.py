@@ -1,6 +1,5 @@
 import os
 import logging
-import signal
 import sys
 import fcntl
 import base64
@@ -57,11 +56,7 @@ def get_model():
             if 'generateContent' in m.supported_generation_methods
         ]
         logger.info(f"Available models: {available}")
-        preferred = [
-            'gemini-2.5-flash',
-            'gemini-1.5-flash',
-            'gemini-1.0-pro-vision',
-        ]
+        preferred = ['gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-1.0-pro-vision']
         for pref in preferred:
             for av in available:
                 if pref in av:
@@ -79,6 +74,15 @@ model = get_model()
 # ─── Data Files ──────────────────────────────────────────────────────────────
 DATA_FILE         = "/tmp/slips_data.json"
 NAME_MAPPING_FILE = "/tmp/name_mappings.json"
+
+# ─── Hindi to English transliteration map ────────────────────────────────────
+HINDI_WORD_MAP = {
+    'आज': datetime.now().strftime('%d-%m-%Y'),
+    'aaj': datetime.now().strftime('%d-%m-%Y'),
+    'today': datetime.now().strftime('%d-%m-%Y'),
+    'TODAY': datetime.now().strftime('%d-%m-%Y'),
+    'Today': datetime.now().strftime('%d-%m-%Y'),
+}
 
 # ─── Data Helpers ────────────────────────────────────────────────────────────
 def load_data():
@@ -101,29 +105,87 @@ def save_name_mappings(mappings):
     with open(NAME_MAPPING_FILE, 'w', encoding='utf-8') as f:
         json.dump(mappings, f, ensure_ascii=False, indent=2)
 
+def transliterate_hindi_name(name: str) -> str:
+    """Basic Hindi to Roman transliteration for common names."""
+    hindi_to_roman = {
+        'अ': 'a', 'आ': 'aa', 'इ': 'i', 'ई': 'ee', 'उ': 'u', 'ऊ': 'oo',
+        'ए': 'e', 'ऐ': 'ai', 'ओ': 'o', 'औ': 'au',
+        'क': 'k', 'ख': 'kh', 'ग': 'g', 'घ': 'gh', 'ङ': 'ng',
+        'च': 'ch', 'छ': 'chh', 'ज': 'j', 'झ': 'jh', 'ञ': 'ny',
+        'ट': 't', 'ठ': 'th', 'ड': 'd', 'ढ': 'dh', 'ण': 'n',
+        'त': 't', 'थ': 'th', 'द': 'd', 'ध': 'dh', 'न': 'n',
+        'प': 'p', 'फ': 'ph', 'ब': 'b', 'भ': 'bh', 'म': 'm',
+        'य': 'y', 'र': 'r', 'ल': 'l', 'व': 'v', 'श': 'sh',
+        'ष': 'sh', 'स': 's', 'ह': 'h',
+        'क्ष': 'ksh', 'त्र': 'tr', 'ज्ञ': 'gya',
+        'ा': 'a', 'ि': 'i', 'ी': 'ee', 'ु': 'u', 'ू': 'oo',
+        'े': 'e', 'ै': 'ai', 'ो': 'o', 'ौ': 'au',
+        'ं': 'n', 'ः': 'h', '्': '', 'ँ': 'n',
+        'ृ': 'ri',
+        '०': '0', '१': '1', '२': '2', '३': '3', '४': '4',
+        '५': '5', '६': '6', '७': '7', '८': '8', '९': '9',
+    }
+    result = name
+    for hindi, roman in hindi_to_roman.items():
+        result = result.replace(hindi, roman)
+    return result.strip()
+
+def normalize_date(date_str: str) -> str:
+    """Convert any date reference to DD-MM-YYYY format."""
+    if not date_str:
+        return datetime.now().strftime('%d-%m-%Y')
+    
+    # Replace Hindi/English today references
+    today = datetime.now().strftime('%d-%m-%Y')
+    today_words = ['आज', 'aaj', 'today', 'TODAY', 'Today', 'N/A', 'na', 'NA']
+    if date_str.strip() in today_words:
+        return today
+
+    # Try to parse common date formats
+    formats = [
+        '%d-%m-%Y', '%d/%m/%Y', '%Y-%m-%d',
+        '%d-%m-%y', '%d/%m/%y',
+        '%d %m %Y', '%d %b %Y', '%d %B %Y',
+    ]
+    for fmt in formats:
+        try:
+            return datetime.strptime(date_str.strip(), fmt).strftime('%d-%m-%Y')
+        except ValueError:
+            continue
+    return date_str  # return as-is if can't parse
+
 def normalize_name(raw_name, mappings):
-    if not raw_name or raw_name.strip().lower() in ('none', 'unknown', ''):
-        return "Unknown"
+    if not raw_name or raw_name.strip().lower() in ('none', 'unknown', 'n/a', ''):
+        return "N/A"
 
     raw_name = raw_name.strip()
 
-    # Remove noise words in Hindi and English
+    # Remove noise words
     noise_words = [
         'village', 'gram', 'nagar', 'mohalla', 'ward',
         'gali', 'road', 'near', 'wala', 'wali',
         'वाला', 'वाली', 'गाँव', 'ग्राम', 'नगर',
         'मोहल्ला', 'रोड', 'गली', 'निवासी', 'पुत्र',
-        's/o', 'w/o', 'r/o', 'son', 'wife'
+        's/o', 'w/o', 'r/o', 'son', 'wife', 'husband',
     ]
     clean_name = raw_name
     for word in noise_words:
-        clean_name = re.sub(word, '', clean_name, flags=re.IGNORECASE).strip()
+        clean_name = re.sub(
+            r'\b' + re.escape(word) + r'\b',
+            '', clean_name, flags=re.IGNORECASE
+        ).strip()
     clean_name = ' '.join(clean_name.split())
 
-    # Title case for English names only
+    # Transliterate Hindi to English
     is_hindi = any('\u0900' <= c <= '\u097F' for c in clean_name)
-    if not is_hindi:
-        clean_name = clean_name.title()
+    if is_hindi:
+        clean_name = transliterate_hindi_name(clean_name)
+
+    # Title case
+    clean_name = clean_name.title().strip()
+
+    if not clean_name:
+        return "N/A"
 
     logger.info(f"Normalizing: '{raw_name}' → cleaned: '{clean_name}'")
 
@@ -154,11 +216,8 @@ def normalize_name(raw_name, mappings):
         if match2 and match2[1] > best_score:
             best_match, best_score = match2[0], match2[1]
 
-        threshold = 70 if is_hindi else 78
-        if best_match and best_score >= threshold:
-            logger.info(
-                f"Fuzzy matched '{clean_name}' → '{best_match}' ({best_score}%)"
-            )
+        if best_match and best_score >= 75:
+            logger.info(f"Fuzzy matched '{clean_name}' → '{best_match}' ({best_score}%)")
             mappings[raw_name]   = best_match
             mappings[clean_name] = best_match
             save_name_mappings(mappings)
@@ -181,31 +240,52 @@ async def read_slip_with_gemini(image_bytes: bytes):
         img.save(buf, format='JPEG', quality=95)
         image_data = base64.standard_b64encode(buf.getvalue()).decode('utf-8')
 
-        prompt = """You are an AI reading a fuel station slip.
+        today = datetime.now().strftime('%d-%m-%Y')
+
+        prompt = f"""You are an AI reading a fuel station slip from India.
 The slip may be handwritten, printed, or a photo of a note.
 It may be in Hindi, English, or mixed language.
+Today's date is {today}.
 
-Read ALL text in the image carefully and extract:
-1. NAME      - customer name only (Hindi or English).
-               Remove any address, village, relationship words like s/o, w/o, r/o.
-               Keep ONLY the person's name.
-2. AMOUNT    - money amount in rupees (numbers only)
-3. VOLUME    - fuel in litres (numbers only).
-               If this is a payment slip with no fuel volume, write N/A
-4. DATE      - any date found on the slip
-5. TYPE      - CREDIT if customer took fuel on credit (उधार/loan)
-               DEBIT if customer is paying back (जमा/payment)
-6. ISLAND    - island number or pump number if visible (1/2/3/4), else write UNKNOWN
-7. EMPLOYEE  - employee name if written on slip, else write UNKNOWN
+Read ALL text in the image carefully and extract these 7 fields:
 
-Reply ONLY in this exact format, nothing else:
+1. NAME      - Customer name ONLY in English (romanized).
+               If name is in Hindi script, transliterate it to English.
+               Remove address, village, s/o, w/o, r/o, relationship words.
+               Example: राम → Ram, सोहन → Sohan
+               If not found write: N/A
+
+2. AMOUNT    - Money amount in rupees, numbers only, no symbols.
+               Example: 1200
+               If not found write: N/A
+
+3. VOLUME    - Fuel volume in litres, numbers only.
+               If this is a payment slip (no fuel given), write: N/A
+               Example: 10.5
+               If not found write: N/A
+
+4. DATE      - Date of transaction in DD-MM-YYYY format.
+               If slip says today/aaj/आज, write today's date: {today}
+               If not found write today's date: {today}
+
+5. TYPE      - Transaction type:
+               Write CREDIT if customer took fuel on credit (उधार/loan/credit)
+               Write DEBIT if customer is paying back (जमा/payment/paid/debit)
+
+6. ISLAND    - Island or pump number (1, 2, 3, or 4).
+               If not visible write: N/A
+
+7. EMPLOYEE  - Employee name in English who wrote the slip.
+               If not visible write: N/A
+
+Reply STRICTLY in this exact format with no extra text or explanation:
 NAME: <value>
 AMOUNT: <value>
-VOLUME: <value or N/A>
+VOLUME: <value>
 DATE: <value>
 TYPE: <CREDIT or DEBIT>
-ISLAND: <number or UNKNOWN>
-EMPLOYEE: <name or UNKNOWN>"""
+ISLAND: <value>
+EMPLOYEE: <value>"""
 
         response = model.generate_content([
             prompt,
@@ -223,48 +303,58 @@ EMPLOYEE: <name or UNKNOWN>"""
 # ─── Parse Gemini Response ───────────────────────────────────────────────────
 def parse_gemini_response(text):
     result = {
-        "name": None, "amount": None, "volume": None,
-        "date": None, "type": None,
-        "island": "UNKNOWN", "employee": "UNKNOWN"
+        "name": "N/A", "amount": "N/A", "volume": "N/A",
+        "date": datetime.now().strftime('%d-%m-%Y'),
+        "type": "CREDIT",
+        "island": "N/A", "employee": "N/A"
     }
     if not text:
         return result
+
     for line in text.strip().split('\n'):
         if ':' not in line:
             continue
         key, _, value = line.partition(':')
         key   = key.strip().upper()
         value = value.strip()
-        if 'NAME'     in key:
-            result['name'] = value
-        elif 'AMOUNT'   in key:
+
+        # Skip empty or placeholder values
+        if not value or value.upper() in ('NONE', 'NULL', ''):
+            continue
+
+        if 'NAME' in key:
+            result['name'] = value if value.upper() != 'N/A' else 'N/A'
+
+        elif 'AMOUNT' in key:
             nums = re.findall(r'[\d.]+', value)
-            result['amount'] = float(nums[0]) if nums else None
-        elif 'VOLUME'   in key:
-            if 'N/A' in value.upper():
+            result['amount'] = float(nums[0]) if nums else 'N/A'
+
+        elif 'VOLUME' in key:
+            if value.upper() == 'N/A':
                 result['volume'] = 'N/A'
             else:
                 nums = re.findall(r'[\d.]+', value)
-                result['volume'] = float(nums[0]) if nums else None
-        elif 'DATE'     in key:
-            result['date'] = value
-        elif 'TYPE'     in key:
-            result['type'] = (
-                'CREDIT' if 'CREDIT' in value.upper() else 'DEBIT'
-            )
-        elif 'ISLAND'   in key:
+                result['volume'] = float(nums[0]) if nums else 'N/A'
+
+        elif 'DATE' in key:
+            result['date'] = normalize_date(value)
+
+        elif 'TYPE' in key:
+            result['type'] = 'CREDIT' if 'CREDIT' in value.upper() else 'DEBIT'
+
+        elif 'ISLAND' in key:
             nums = re.findall(r'\d+', value)
-            result['island'] = nums[0] if nums else 'UNKNOWN'
+            result['island'] = nums[0] if nums else 'N/A'
+
         elif 'EMPLOYEE' in key:
-            result['employee'] = (
-                value if value.upper() != 'UNKNOWN' else 'UNKNOWN'
-            )
+            result['employee'] = value if value.upper() != 'N/A' else 'N/A'
+
     return result
 
 # ─── Photo Handler ───────────────────────────────────────────────────────────
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
-    sender  = update.effective_user.first_name or "Unknown"
+    sender  = update.effective_user.first_name or "N/A"
     logger.info(f"Photo from {sender} in chat {chat_id}")
 
     if not GROUP_CHAT_ID:
@@ -280,9 +370,8 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await update.message.reply_text("📖 Reading slip... please wait!")
 
-        gemini_text = await read_slip_with_gemini(bytes(img_bytes))
-        parsed      = parse_gemini_response(gemini_text)
-
+        gemini_text     = await read_slip_with_gemini(bytes(img_bytes))
+        parsed          = parse_gemini_response(gemini_text)
         mappings        = load_name_mappings()
         normalized_name = normalize_name(parsed['name'], mappings)
 
@@ -305,10 +394,12 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         type_label   = "🔴 LOANED" if parsed['type'] == 'CREDIT' else "🟢 PAID"
         volume_label = "N/A" if parsed['volume'] == 'N/A' else f"{parsed['volume']} L"
+        amount_label = f"₹{parsed['amount']}" if parsed['amount'] != 'N/A' else 'N/A'
+
         await update.message.reply_text(
             f"✅ Slip recorded!\n\n"
             f"👤 Name: {normalized_name}\n"
-            f"💰 Amount: ₹{parsed['amount']}\n"
+            f"💰 Amount: {amount_label}\n"
             f"⛽ Volume: {volume_label}\n"
             f"📅 Date: {parsed['date']}\n"
             f"📊 Type: {type_label}\n"
@@ -339,11 +430,11 @@ async def generate_daily_excel(bot, chat_id):
 
         hdr_fill = PatternFill("solid", fgColor="1F4E79")
         hdr_font = Font(color="FFFFFF", bold=True, size=12)
-        ctr      = Alignment(horizontal='center')
+        ctr      = Alignment(horizontal='center', wrap_text=True)
 
         headers = [
             "#", "Customer Name", "Raw Name",
-            "Amount (₹)", "Volume (L)", "Date",
+            "Amount (Rs)", "Volume (L)", "Date",
             "Transaction", "Island", "Employee",
             "Recorded By", "Time"
         ]
@@ -351,65 +442,77 @@ async def generate_daily_excel(bot, chat_id):
             c = ws.cell(row=1, column=col, value=h)
             c.fill, c.font, c.alignment = hdr_fill, hdr_font, ctr
 
-        # Customer summary
+        # Customer summary dict
         summary = {}
         for e in data:
-            n = e.get('normalized_name', 'Unknown')
+            n = e.get('normalized_name', 'N/A')
             summary.setdefault(n, {'loaned': 0, 'paid': 0})
-            amt = e.get('amount') or 0
-            if e.get('type') == 'CREDIT':
-                summary[n]['loaned'] += amt
-            else:
-                summary[n]['paid'] += amt
+            amt = e.get('amount')
+            if isinstance(amt, (int, float)):
+                if e.get('type') == 'CREDIT':
+                    summary[n]['loaned'] += amt
+                else:
+                    summary[n]['paid'] += amt
 
         # Data rows
         for i, e in enumerate(data, 2):
-            t             = e.get('type', 'CREDIT')
-            color         = "FFE6E6" if t == 'CREDIT' else "E6FFE6"
-            fill          = PatternFill("solid", fgColor=color)
-            trans_label   = 'LOANED' if t == 'CREDIT' else 'PAID'
-            volume_val    = 'N/A' if t == 'DEBIT' else e.get('volume', '')
+            t           = e.get('type', 'CREDIT')
+            color       = "FFE6E6" if t == 'CREDIT' else "E6FFE6"
+            fill        = PatternFill("solid", fgColor=color)
+            trans_label = 'LOANED' if t == 'CREDIT' else 'PAID'
+            volume_val  = 'N/A' if t == 'DEBIT' else e.get('volume', 'N/A')
+            amt_val     = e.get('amount', 'N/A')
 
             for col, val in enumerate([
                 i - 1,
-                e.get('normalized_name', ''),
-                e.get('raw_name', ''),
-                e.get('amount', ''),
+                e.get('normalized_name', 'N/A'),
+                e.get('raw_name', 'N/A'),
+                amt_val,
                 volume_val,
-                e.get('date', ''),
+                e.get('date', 'N/A'),
                 trans_label,
-                e.get('island', 'UNKNOWN'),
-                e.get('employee', 'UNKNOWN'),
-                e.get('sender', ''),
-                (e.get('timestamp') or '')[:16],
+                e.get('island', 'N/A'),
+                e.get('employee', 'N/A'),
+                e.get('sender', 'N/A'),
+                (e.get('timestamp') or '')[:16].replace('T', ' '),
             ], 1):
-                c = ws.cell(row=i, column=col, value=val)
+                c           = ws.cell(row=i, column=col, value=val)
                 c.fill      = fill
                 c.alignment = ctr
 
-        # Summary sheet
+        # ── Customer Summary Sheet ──────────────────────────────────────────
         ws2 = wb.create_sheet("Customer Summary")
         sum_headers = [
-            "Customer Name", "Total Loaned (₹)",
-            "Total Paid (₹)", "Outstanding (₹)"
+            "Customer Name", "Total Loaned (Rs)",
+            "Total Paid (Rs)", "Outstanding (Rs)", "Status"
         ]
         for col, h in enumerate(sum_headers, 1):
-            c = ws2.cell(row=1, column=col, value=h)
+            c           = ws2.cell(row=1, column=col, value=h)
             c.font      = Font(bold=True, color="FFFFFF")
             c.fill      = PatternFill("solid", fgColor="1F4E79")
             c.alignment = ctr
 
         for i, (name, amt) in enumerate(summary.items(), 2):
             outstanding = amt['loaned'] - amt['paid']
-            ws2.cell(row=i, column=1, value=name)
-            ws2.cell(row=i, column=2, value=amt['loaned'])
-            ws2.cell(row=i, column=3, value=amt['paid'])
-            c = ws2.cell(row=i, column=4, value=outstanding)
-            c.alignment = ctr
-            if outstanding > 0:
-                c.fill = PatternFill("solid", fgColor="FFE6E6")
-            elif outstanding == 0:
-                c.fill = PatternFill("solid", fgColor="E6FFE6")
+            status      = "CLEARED" if outstanding == 0 else f"DUE Rs{outstanding:.0f}"
+
+            ws2.cell(row=i, column=1, value=name).alignment = ctr
+            ws2.cell(row=i, column=2, value=amt['loaned']).alignment = ctr
+            ws2.cell(row=i, column=3, value=amt['paid']).alignment = ctr
+
+            c_out       = ws2.cell(row=i, column=4, value=outstanding)
+            c_out.alignment = ctr
+            c_out.fill  = PatternFill(
+                "solid",
+                fgColor="FFE6E6" if outstanding > 0 else "E6FFE6"
+            )
+
+            c_status        = ws2.cell(row=i, column=5, value=status)
+            c_status.alignment = ctr
+            c_status.font   = Font(
+                bold=True,
+                color="CC0000" if outstanding > 0 else "006600"
+            )
 
         # Auto column width
         for sheet in [ws, ws2]:
@@ -419,7 +522,7 @@ async def generate_daily_excel(bot, chat_id):
                     col[0].column_letter
                 ].width = min(w + 4, 40)
 
-        filename = f"RCHPC_Report_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
+        filename = f"RCHPC_Report_{datetime.now().strftime('%d%m%Y_%H%M')}.xlsx"
         wb.save(f"/tmp/{filename}")
 
         with open(f"/tmp/{filename}", 'rb') as f:
@@ -430,7 +533,8 @@ async def generate_daily_excel(bot, chat_id):
                 caption=(
                     f"📊 RCHPC Daily Report\n"
                     f"📅 {datetime.now().strftime('%d %b %Y')}\n"
-                    f"✅ {len(data)} slips processed"
+                    f"✅ {len(data)} slips processed\n"
+                    f"👥 {len(summary)} unique customers"
                 )
             )
         save_data([])
@@ -453,6 +557,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"✅ Running fine\n"
             f"📝 Slips today: {len(data)}\n"
             f"🕕 Auto report at: 6:00 PM\n"
+            f"📅 Date: {datetime.now().strftime('%d-%m-%Y')}\n"
             f"💬 Chat ID: {chat_id}"
         )
 
