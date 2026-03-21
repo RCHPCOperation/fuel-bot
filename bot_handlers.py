@@ -56,13 +56,13 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         replies  = []
 
         for idx, parsed in enumerate(slips, 1):
-            normalized_name = normalize_name(parsed['name'], mappings)
+            normalized_name = normalize_name(parsed.get('customer_name', 'N/A'), mappings)
             entry = {
                 "timestamp":       datetime.now().isoformat(),
                 "sender":          sender,
                 "chat_id":         chat_id,
                 "slip_no":         parsed['slip_no'],
-                "raw_name":        parsed['name'],
+                "raw_name":        parsed.get('customer_name', 'N/A'),
                 "normalized_name": normalized_name,
                 "amount":          parsed['amount'],
                 "volume":          parsed['volume'],
