@@ -1,38 +1,60 @@
 import os
 import logging
+import signal
+import sys
+import fcntl
+import base64
+import re
+import json
+import io
+from datetime import datetime
+
 import google.generativeai as genai
 from telegram import Update
 from telegram.ext import Application, MessageHandler, filters, ContextTypes
 from PIL import Image
-import io
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment
 from rapidfuzz import fuzz, process
-from datetime import datetime
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-import json
-import re
 
-# Logging
+# ─── Single Instance Lock ───────────────────────────────────────────────────
+try:
+    lock_file = open('/tmp/fuel_bot.lock', 'w')
+    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except IOError:
+    print("Another instance is already running. Exiting.")
+    sys.exit(0)
+
+# ─── Logging ─────────────────────────────────────────────────────────────────
 logging.basicConfig(
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    format='%(asctime)s - %(levelname)s - %(message)s',
     level=logging.INFO
 )
 logger = logging.getLogger(__name__)
 
-# Config
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-GROUP_CHAT_ID = os.environ.get("GROUP_CHAT_ID", None)
+# ─── Config ──────────────────────────────────────────────────────────────────
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+GEMINI_API_KEY     = os.environ.get("GEMINI_API_KEY", "")
+GROUP_CHAT_ID      = os.environ.get("GROUP_CHAT_ID", None)
 
-# Gemini setup
+if not TELEGRAM_BOT_TOKEN:
+    logger.error("TELEGRAM_BOT_TOKEN is missing!")
+    sys.exit(1)
+
+if not GEMINI_API_KEY:
+    logger.error("GEMINI_API_KEY is missing!")
+    sys.exit(1)
+
+# ─── Gemini Setup ────────────────────────────────────────────────────────────
 genai.configure(api_key=GEMINI_API_KEY)
 model = genai.GenerativeModel('gemini-1.5-flash')
 
-# Data storage
-DATA_FILE = "slips_data.json"
-NAME_MAPPING_FILE = "name_mappings.json"
+# ─── Data Files ──────────────────────────────────────────────────────────────
+DATA_FILE         = "/tmp/slips_data.json"
+NAME_MAPPING_FILE = "/tmp/name_mappings.json"
 
+# ─── Data Helpers ────────────────────────────────────────────────────────────
 def load_data():
     if os.path.exists(DATA_FILE):
         with open(DATA_FILE, 'r', encoding='utf-8') as f:
@@ -54,266 +76,263 @@ def save_name_mappings(mappings):
         json.dump(mappings, f, ensure_ascii=False, indent=2)
 
 def normalize_name(raw_name, mappings):
-    if not raw_name:
-        return raw_name
+    if not raw_name or raw_name.lower() in ('none', 'unknown', ''):
+        return "Unknown"
     raw_name = raw_name.strip()
-    # Check exact match first
     if raw_name in mappings:
         return mappings[raw_name]
-    # Fuzzy match against known canonical names
     canonical_names = list(set(mappings.values()))
     if canonical_names:
-        match = process.extractOne(raw_name, canonical_names, scorer=fuzz.token_sort_ratio)
+        match = process.extractOne(
+            raw_name, canonical_names, scorer=fuzz.token_sort_ratio
+        )
         if match and match[1] >= 80:
             mappings[raw_name] = match[0]
             save_name_mappings(mappings)
             return match[0]
-    # New name - add as canonical
     mappings[raw_name] = raw_name
     save_name_mappings(mappings)
     return raw_name
 
-async def read_slip_with_gemini(image_bytes):
+# ─── Gemini Image Reader ─────────────────────────────────────────────────────
+async def read_slip_with_gemini(image_bytes: bytes):
     try:
-        # Convert image to base64 for Gemini
-        import base64
-        image_data = base64.standard_b64encode(image_bytes).decode('utf-8')
-        
-        prompt = """You are reading a fuel station slip. This could be:
-- A handwritten paper slip
-- A screenshot of text
-- A typed or printed receipt
-- A photo of a note
+        # Enhance image
+        img = Image.open(io.BytesIO(image_bytes)).convert('RGB')
+        if img.width < 800:
+            ratio = 800 / img.width
+            img = img.resize(
+                (800, int(img.height * ratio)), Image.LANCZOS
+            )
+        buf = io.BytesIO()
+        img.save(buf, format='JPEG', quality=95)
+        image_data = base64.standard_b64encode(buf.getvalue()).decode('utf-8')
 
-Extract these 5 fields from whatever is visible in the image:
-1. Customer Name (in Hindi or English, ignore village/address if added)
-2. Fuel Amount in Rupees (just the number)
-3. Fuel Volume in Litres (just the number)
-4. Date (in any format you see)
-5. Transaction Type - CREDIT means customer took fuel on credit, DEBIT or PAYMENT means customer is paying back
+        prompt = """You are an AI reading a fuel station slip.
+The slip may be handwritten, printed, or a photo of a note.
+It may be in Hindi, English, or mixed.
 
-If a field is not clearly visible, make your best guess from context.
+Read ALL text in the image carefully and extract:
+1. NAME     - customer name (ignore address/village)
+2. AMOUNT   - money amount in rupees (numbers only)
+3. VOLUME   - fuel in litres (numbers only)
+4. DATE     - any date found
+5. TYPE     - CREDIT if customer took fuel on credit (उधार)
+              DEBIT if customer is paying back (जमा/payment)
 
-Reply ONLY in this exact format with no extra text:
-NAME: <name>
-AMOUNT: <number only>
-VOLUME: <number only>
-DATE: <date>
+Reply ONLY in this exact format, nothing else:
+NAME: <value>
+AMOUNT: <value>
+VOLUME: <value>
+DATE: <value>
 TYPE: <CREDIT or DEBIT>"""
 
         response = model.generate_content([
             prompt,
-            {
-                "mime_type": "image/jpeg",
-                "data": image_data
-            }
+            {"mime_type": "image/jpeg", "data": image_data}
         ])
-        logger.info(f"Gemini response: {response.text}")
+        logger.info(f"Gemini response:\n{response.text}")
         return response.text
+
     except Exception as e:
         logger.error(f"Gemini error: {e}")
         return None
 
+# ─── Parse Gemini Response ───────────────────────────────────────────────────
 def parse_gemini_response(text):
     result = {
-        "name": None,
-        "amount": None,
-        "volume": None,
-        "date": None,
-        "type": None
+        "name": None, "amount": None,
+        "volume": None, "date": None, "type": None
     }
     if not text:
         return result
-    lines = text.strip().split('\n')
-    for line in lines:
-        if ':' in line:
-            key, _, value = line.partition(':')
-            key = key.strip().upper()
-            value = value.strip()
-            if 'NAME' in key:
-                result['name'] = value
-            elif 'AMOUNT' in key:
-                numbers = re.findall(r'[\d.]+', value)
-                result['amount'] = float(numbers[0]) if numbers else None
-            elif 'VOLUME' in key:
-                numbers = re.findall(r'[\d.]+', value)
-                result['volume'] = float(numbers[0]) if numbers else None
-            elif 'DATE' in key:
-                result['date'] = value
-            elif 'TYPE' in key:
-                result['type'] = 'CREDIT' if 'CREDIT' in value.upper() else 'DEBIT'
+    for line in text.strip().split('\n'):
+        if ':' not in line:
+            continue
+        key, _, value = line.partition(':')
+        key   = key.strip().upper()
+        value = value.strip()
+        if 'NAME'   in key:
+            result['name'] = value
+        elif 'AMOUNT' in key:
+            nums = re.findall(r'[\d.]+', value)
+            result['amount'] = float(nums[0]) if nums else None
+        elif 'VOLUME' in key:
+            nums = re.findall(r'[\d.]+', value)
+            result['volume'] = float(nums[0]) if nums else None
+        elif 'DATE'  in key:
+            result['date'] = value
+        elif 'TYPE'  in key:
+            result['type'] = (
+                'CREDIT' if 'CREDIT' in value.upper() else 'DEBIT'
+            )
     return result
 
+# ─── Photo Handler ───────────────────────────────────────────────────────────
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
-    chat_title = update.effective_chat.title or "Private"
-    sender = update.effective_user.first_name or "Unknown"
-    logger.info(f"Photo received from {sender} in chat {chat_id} ({chat_title})")
+    sender  = update.effective_user.first_name or "Unknown"
+    logger.info(f"Photo from {sender} in chat {chat_id}")
 
-    # Print chat ID for first time setup
     if not GROUP_CHAT_ID:
         await update.message.reply_text(
-            f"📋 GROUP CHAT ID: {chat_id}\n"
-            f"Add this to Railway Variables as GROUP_CHAT_ID"
+            f"ℹ️ Add this to Railway Variables:\n"
+            f"GROUP_CHAT_ID = {chat_id}"
         )
 
     try:
-        # Get highest quality photo
-        photo = update.message.photo[-1]
+        photo     = update.message.photo[-1]
         photo_file = await context.bot.get_file(photo.file_id)
-        image_bytes = await photo_file.download_as_bytearray()
+        img_bytes  = await photo_file.download_as_bytearray()
 
         await update.message.reply_text("📖 Reading slip... please wait!")
 
-        # Extract text with Gemini
-        gemini_response = await read_slip_with_gemini(bytes(image_bytes))
-        parsed = parse_gemini_response(gemini_response)
+        gemini_text = await read_slip_with_gemini(bytes(img_bytes))
+        parsed      = parse_gemini_response(gemini_text)
 
-        # Normalize name
-        mappings = load_name_mappings()
+        mappings        = load_name_mappings()
         normalized_name = normalize_name(parsed['name'], mappings)
 
-        # Save to data
-        slip_entry = {
-            "timestamp": datetime.now().isoformat(),
-            "sender": sender,
-            "chat_id": chat_id,
-            "raw_name": parsed['name'],
+        entry = {
+            "timestamp":       datetime.now().isoformat(),
+            "sender":          sender,
+            "chat_id":         chat_id,
+            "raw_name":        parsed['name'],
             "normalized_name": normalized_name,
-            "amount": parsed['amount'],
-            "volume": parsed['volume'],
-            "date": parsed['date'],
-            "type": parsed['type']
+            "amount":          parsed['amount'],
+            "volume":          parsed['volume'],
+            "date":            parsed['date'],
+            "type":            parsed['type'],
         }
-
         data = load_data()
-        data.append(slip_entry)
+        data.append(entry)
         save_data(data)
 
-        # Reply with confirmation
-        type_emoji = "🔴 CREDIT" if parsed['type'] == 'CREDIT' else "🟢 PAYMENT"
-        reply = (
+        type_label = "🔴 CREDIT" if parsed['type'] == 'CREDIT' else "🟢 PAYMENT"
+        await update.message.reply_text(
             f"✅ Slip recorded!\n\n"
             f"👤 Name: {normalized_name}\n"
             f"💰 Amount: ₹{parsed['amount']}\n"
             f"⛽ Volume: {parsed['volume']} L\n"
             f"📅 Date: {parsed['date']}\n"
-            f"📊 Type: {type_emoji}"
+            f"📊 Type: {type_label}"
         )
-        await update.message.reply_text(reply)
 
     except Exception as e:
-        logger.error(f"Error processing photo: {e}")
-        await update.message.reply_text("❌ Error reading slip. Please try again.")
+        logger.error(f"Photo handler error: {e}")
+        await update.message.reply_text(
+            "❌ Error reading slip. Please send a clearer photo."
+        )
 
+# ─── Excel Generator ─────────────────────────────────────────────────────────
 async def generate_daily_excel(bot, chat_id):
     try:
         data = load_data()
         if not data:
-            await bot.send_message(chat_id=chat_id, text="📊 No slips recorded today.")
+            await bot.send_message(
+                chat_id=chat_id,
+                text="📊 No slips recorded today."
+            )
             return
 
-        # Create Excel
         wb = openpyxl.Workbook()
         ws = wb.active
         ws.title = "Daily Report"
 
-        # Header style
-        header_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
-        header_font = Font(color="FFFFFF", bold=True, size=12)
+        hdr_fill = PatternFill("solid", fgColor="1F4E79")
+        hdr_font = Font(color="FFFFFF", bold=True, size=12)
+        ctr      = Alignment(horizontal='center')
 
-        headers = ["#", "Customer Name", "Raw Name", "Amount (₹)",
-                  "Volume (L)", "Date", "Type", "Recorded By", "Time"]
-        for col, header in enumerate(headers, 1):
-            cell = ws.cell(row=1, column=col, value=header)
-            cell.fill = header_fill
-            cell.font = header_font
-            cell.alignment = Alignment(horizontal='center')
+        headers = [
+            "#", "Customer Name", "Raw Name",
+            "Amount (₹)", "Volume (L)", "Date",
+            "Type", "Recorded By", "Time"
+        ]
+        for col, h in enumerate(headers, 1):
+            c = ws.cell(row=1, column=col, value=h)
+            c.fill, c.font, c.alignment = hdr_fill, hdr_font, ctr
 
-        # Summary by customer
-        customer_summary = {}
-        for entry in data:
-            name = entry.get('normalized_name', 'Unknown')
-            if name not in customer_summary:
-                customer_summary[name] = {'credit': 0, 'debit': 0}
-            amount = entry.get('amount', 0) or 0
-            if entry.get('type') == 'CREDIT':
-                customer_summary[name]['credit'] += amount
+        # Customer summary
+        summary = {}
+        for e in data:
+            n = e.get('normalized_name', 'Unknown')
+            summary.setdefault(n, {'credit': 0, 'debit': 0})
+            amt = e.get('amount') or 0
+            if e.get('type') == 'CREDIT':
+                summary[n]['credit'] += amt
             else:
-                customer_summary[name]['debit'] += amount
+                summary[n]['debit'] += amt
 
         # Data rows
-        for row_idx, entry in enumerate(data, 2):
-            t = entry.get('type', '')
-            row_fill = PatternFill(start_color="FFE6E6", end_color="FFE6E6", fill_type="solid") \
-                if t == 'CREDIT' else \
-                PatternFill(start_color="E6FFE6", end_color="E6FFE6", fill_type="solid")
-
-            values = [
-                row_idx - 1,
-                entry.get('normalized_name', ''),
-                entry.get('raw_name', ''),
-                entry.get('amount', ''),
-                entry.get('volume', ''),
-                entry.get('date', ''),
-                entry.get('type', ''),
-                entry.get('sender', ''),
-                entry.get('timestamp', '')[:16]
-            ]
-            for col, val in enumerate(values, 1):
-                cell = ws.cell(row=row_idx, column=col, value=val)
-                cell.fill = row_fill
-                cell.alignment = Alignment(horizontal='center')
+        for i, e in enumerate(data, 2):
+            color = "FFE6E6" if e.get('type') == 'CREDIT' else "E6FFE6"
+            fill  = PatternFill("solid", fgColor=color)
+            for col, val in enumerate([
+                i - 1,
+                e.get('normalized_name', ''),
+                e.get('raw_name', ''),
+                e.get('amount', ''),
+                e.get('volume', ''),
+                e.get('date', ''),
+                e.get('type', ''),
+                e.get('sender', ''),
+                (e.get('timestamp') or '')[:16],
+            ], 1):
+                c = ws.cell(row=i, column=col, value=val)
+                c.fill      = fill
+                c.alignment = ctr
 
         # Summary sheet
         ws2 = wb.create_sheet("Customer Summary")
-        ws2.cell(row=1, column=1, value="Customer Name").font = Font(bold=True)
-        ws2.cell(row=1, column=2, value="Total Credit (₹)").font = Font(bold=True)
-        ws2.cell(row=1, column=3, value="Total Payment (₹)").font = Font(bold=True)
-        ws2.cell(row=1, column=4, value="Outstanding (₹)").font = Font(bold=True)
+        for col, h in enumerate(
+            ["Customer", "Total Credit ₹", "Total Payment ₹", "Outstanding ₹"], 1
+        ):
+            ws2.cell(row=1, column=col, value=h).font = Font(bold=True)
 
-        for row_idx, (name, amounts) in enumerate(customer_summary.items(), 2):
-            outstanding = amounts['credit'] - amounts['debit']
-            ws2.cell(row=row_idx, column=1, value=name)
-            ws2.cell(row=row_idx, column=2, value=amounts['credit'])
-            ws2.cell(row=row_idx, column=3, value=amounts['debit'])
-            cell = ws2.cell(row=row_idx, column=4, value=outstanding)
+        for i, (name, amt) in enumerate(summary.items(), 2):
+            outstanding = amt['credit'] - amt['debit']
+            ws2.cell(row=i, column=1, value=name)
+            ws2.cell(row=i, column=2, value=amt['credit'])
+            ws2.cell(row=i, column=3, value=amt['debit'])
+            c = ws2.cell(row=i, column=4, value=outstanding)
             if outstanding > 0:
-                cell.fill = PatternFill(start_color="FFE6E6", end_color="FFE6E6", fill_type="solid")
+                c.fill = PatternFill("solid", fgColor="FFE6E6")
 
-        # Auto width
-        for ws_obj in [ws, ws2]:
-            for col in ws_obj.columns:
-                max_len = max((len(str(c.value or '')) for c in col), default=10)
-                ws_obj.column_dimensions[col[0].column_letter].width = min(max_len + 4, 40)
+        # Auto column width
+        for sheet in [ws, ws2]:
+            for col in sheet.columns:
+                w = max((len(str(c.value or '')) for c in col), default=10)
+                sheet.column_dimensions[
+                    col[0].column_letter
+                ].width = min(w + 4, 40)
 
-        # Save and send
         filename = f"RCHPC_Report_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
-        wb.save(filename)
+        wb.save(f"/tmp/{filename}")
 
-        with open(filename, 'rb') as f:
+        with open(f"/tmp/{filename}", 'rb') as f:
             await bot.send_document(
                 chat_id=chat_id,
                 document=f,
                 filename=filename,
-                caption=f"📊 RCHPC Daily Report\n📅 {datetime.now().strftime('%d %b %Y')}\n✅ {len(data)} slips processed"
+                caption=(
+                    f"📊 RCHPC Daily Report\n"
+                    f"📅 {datetime.now().strftime('%d %b %Y')}\n"
+                    f"✅ {len(data)} slips processed"
+                )
             )
-
-        # Clear today's data
         save_data([])
         logger.info("Daily report sent and data cleared.")
 
     except Exception as e:
-        logger.error(f"Excel generation error: {e}")
+        logger.error(f"Excel error: {e}")
 
+# ─── Text Handler ─────────────────────────────────────────────────────────────
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
-    text = update.message.text.lower()
+    text    = (update.message.text or '').lower().strip()
+
     if text == '/report':
-        if GROUP_CHAT_ID and str(chat_id) == str(GROUP_CHAT_ID):
-            await generate_daily_excel(context.bot, chat_id)
-        else:
-            await generate_daily_excel(context.bot, chat_id)
+        await generate_daily_excel(context.bot, chat_id)
     elif text == '/status':
         data = load_data()
         await update.message.reply_text(
@@ -324,12 +343,23 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"💬 Chat ID: {chat_id}"
         )
 
+# ─── Main ─────────────────────────────────────────────────────────────────────
 def main():
-    app = Application.builder().token(TELEGRAM_BOT_TOKEN).connect_timeout(30).read_timeout(30).build()
+    logger.info("🚀 Starting RCHPC Bot...")
+
+    app = (
+        Application.builder()
+        .token(TELEGRAM_BOT_TOKEN)
+        .connect_timeout(30)
+        .read_timeout(30)
+        .write_timeout(30)
+        .pool_timeout(30)
+        .build()
+    )
+
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT, handle_text))
 
-    # Scheduler for 6 PM daily report
     scheduler = AsyncIOScheduler()
     if GROUP_CHAT_ID:
         scheduler.add_job(
@@ -341,12 +371,11 @@ def main():
         )
     scheduler.start()
 
-    logger.info("🚀 RCHPC Bot started!")
     app.run_polling(
-    drop_pending_updates=True,
-    allowed_updates=["message"],
-    close_loop=False
-)
+        drop_pending_updates=True,
+        allowed_updates=Update.ALL_TYPES,
+        stop_signals=[signal.SIGINT, signal.SIGTERM]
+    )
 
 if __name__ == '__main__':
     main()
