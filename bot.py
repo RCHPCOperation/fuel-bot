@@ -48,7 +48,7 @@ if not GEMINI_API_KEY:
 
 # ─── Gemini Setup ────────────────────────────────────────────────────────────
 genai.configure(api_key=GEMINI_API_KEY)
-model = genai.GenerativeModel('gemini-2.0-flash')
+model = genai.GenerativeModel('gemini-2.0-flash-exp')
 
 # ─── Data Files ──────────────────────────────────────────────────────────────
 DATA_FILE         = "/tmp/slips_data.json"
@@ -131,9 +131,12 @@ TYPE: <CREDIT or DEBIT>"""
             prompt,
             {"mime_type": "image/jpeg", "data": image_data}
         ])
-        logger.info(f"Gemini response:\n{response.text}")
+        logger.info(f"Gemini raw response:\n{response.text}")
+        # Try to check if response is empty
+        if not response.text or len(response.text.strip()) == 0:
+            logger.error("Gemini returned empty response!")
+            return None
         return response.text
-
     except Exception as e:
         logger.error(f"Gemini error: {e}")
         return None
