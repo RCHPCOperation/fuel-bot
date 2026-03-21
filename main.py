@@ -8,6 +8,9 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from config import TELEGRAM_BOT_TOKEN, GROUP_CHAT_ID
 from bot_handlers import handle_photo, handle_text, daily_auto_report
 
+from telegram.ext import MessageHandler, filters
+from name_learner import handle_mapping_excel
+
 logger = logging.getLogger(__name__)
 
 def main():
@@ -25,6 +28,12 @@ def main():
 
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT,  handle_text))
+    app.add_handler(MessageHandler(
+        filters.Document.MimeType(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        ),
+        handle_mapping_excel
+    ))
 
     scheduler = AsyncIOScheduler()
     if GROUP_CHAT_ID:
