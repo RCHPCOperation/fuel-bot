@@ -64,19 +64,20 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "slip_no":         parsed['slip_no'],
                 "raw_name":        parsed.get('customer_name', 'N/A'),
                 "normalized_name": normalized_name,
-                "amount":          parsed['amount'],
-                "volume":          parsed['volume'],
+                "amount":          parsed['total_amount'],
+                "volume":          parsed['diesel_vol'] if parsed['product'] != 'PETROL' else parsed['petrol_vol'],
                 "date":            parsed['date'],
                 "type":            parsed['type'],
                 "product":         parsed['product'],
-                "island":          parsed['island'],
-                "employee":        parsed['employee'],
+                "island":          parsed.get('nozzle_no', 'N/A'),
+                "employee":        parsed.get('employee_name', 'N/A'),
             }
             data.append(entry)
 
             type_label   = "🔴 LOANED" if parsed['type'] == 'CREDIT' else "🟢 PAID"
-            volume_label = "N/A" if parsed['volume'] == 'N/A' else f"{parsed['volume']} L"
-            amount_label = f"Rs {parsed['amount']}" if parsed['amount'] != 'N/A' else 'N/A'
+            vol = parsed['diesel_vol'] if parsed['product'] != 'PETROL' else parsed['petrol_vol']
+            volume_label = "N/A" if vol == 0.0 else f"{vol} L"
+            amount_label = f"Rs {parsed['total_amount']}" if parsed['total_amount'] != 0.0 else 'N/A'
             header       = f"📋 Slip {idx}/{len(slips)}" if len(slips) > 1 else "📋 Slip"
 
             replies.append(
