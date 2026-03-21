@@ -47,8 +47,30 @@ if not GEMINI_API_KEY:
     sys.exit(1)
 
 # ─── Gemini Setup ────────────────────────────────────────────────────────────
+import google.generativeai as genai
 genai.configure(api_key=GEMINI_API_KEY)
-model = genai.GenerativeModel('gemini-pro-vision')
+
+# Auto-select best available model
+def get_model():
+    preferred = [
+        'gemini-1.5-flash',
+        'gemini-1.5-pro',
+        'gemini-pro-vision',
+        'gemini-2.0-flash',
+    ]
+    try:
+        available = [m.name for m in genai.list_models()]
+        logger.info(f"Available Gemini models: {available}")
+        for name in preferred:
+            for av in available:
+                if name in av:
+                    logger.info(f"Using model: {av}")
+                    return genai.GenerativeModel(av)
+    except Exception as e:
+        logger.error(f"Model listing error: {e}")
+    return genai.GenerativeModel('gemini-1.5-flash')
+
+model = get_model()
 
 # ─── Data Files ──────────────────────────────────────────────────────────────
 DATA_FILE         = "/tmp/slips_data.json"
