@@ -76,17 +76,25 @@ def normalize_name(raw_name, mappings):
 async def read_slip_with_gemini(image_bytes):
     try:
         image = Image.open(io.BytesIO(image_bytes))
-        prompt = """Read this fuel station slip image carefully and extract:
-1. Customer Name (could be in Hindi or English)
-2. Fuel Amount (in Rupees)
-3. Fuel Volume (in Litres)
-4. Date (any format)
-5. Transaction Type - is this a CREDIT (customer taking fuel on credit) or DEBIT/PAYMENT (customer paying back)?
+        prompt = """You are reading a fuel station slip. This could be:
+- A handwritten paper slip
+- A screenshot of text
+- A typed or printed receipt
+- A photo of a note
 
-Reply ONLY in this exact format:
+Extract these 5 fields from whatever is visible in the image:
+1. Customer Name (in Hindi or English, ignore village/address if added)
+2. Fuel Amount in Rupees (just the number)
+3. Fuel Volume in Litres (just the number)
+4. Date (in any format you see)
+5. Transaction Type - CREDIT means customer took fuel on credit, DEBIT or PAYMENT means customer is paying back
+
+If a field is not clearly visible, make your best guess from context.
+
+Reply ONLY in this exact format with no extra text:
 NAME: <name>
-AMOUNT: <amount in numbers only>
-VOLUME: <volume in numbers only>
+AMOUNT: <number only>
+VOLUME: <number only>
 DATE: <date>
 TYPE: <CREDIT or DEBIT>"""
 
