@@ -325,7 +325,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 def main():
-    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+    app = Application.builder().token(TELEGRAM_BOT_TOKEN).connect_timeout(30).read_timeout(30).build()
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT, handle_text))
 
@@ -342,7 +342,11 @@ def main():
     scheduler.start()
 
     logger.info("🚀 RCHPC Bot started!")
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(
+    drop_pending_updates=True,
+    allowed_updates=["message"],
+    close_loop=False
+)
 
 if __name__ == '__main__':
     main()
