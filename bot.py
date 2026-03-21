@@ -48,7 +48,7 @@ if not GEMINI_API_KEY:
 
 # ─── Gemini Setup ────────────────────────────────────────────────────────────
 genai.configure(api_key=GEMINI_API_KEY)
-model = genai.GenerativeModel('gemini-1.5-flash')
+model = genai.GenerativeModel('gemini-2.0-flash')
 
 # ─── Data Files ──────────────────────────────────────────────────────────────
 DATA_FILE         = "/tmp/slips_data.json"
