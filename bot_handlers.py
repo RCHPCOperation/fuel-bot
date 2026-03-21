@@ -1,0 +1,201 @@
+# bot_handlers.py — Telegram message and command handlers
+# ⭐ EDIT THIS FILE to add new commands or change bot responses
+import logging
+from datetime import datetime, timedelta
+from telegram import Update
+from telegram.ext import ContextTypes
+
+from config import GROUP_CHAT_ID
+from data_store import load_data, save_data, load_name_mappings, filter_data_by_date
+from name_utils import normalize_name
+from image_reader import read_slips_from_image, parse_slips
+from excel_writer import generate_excel
+
+logger = logging.getLogger(__name__)
+
+# ─── Photo Handler ────────────────────────────────────────────────────────
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    sender  = update.effective_user.first_name or "N/A"
+    logger.info(f"Photo from {sender} in chat {chat_id}")
+
+    if not GROUP_CHAT_ID:
+        await update.message.reply_text(
+            f"ℹ️ Add this to Railway Variables:\nGROUP_CHAT_ID = {chat_id}"
+        )
+    try:
+        photo      = update.message.photo[-1]
+        photo_file = await context.bot.get_file(photo.file_id)
+        img_bytes  = await photo_file.download_as_bytearray()
+
+        await update.message.reply_text("📖 Reading slip(s)... please wait!")
+
+        gemini_text = await read_slips_from_image(bytes(img_bytes))
+        if not gemini_text:
+            await update.message.reply_text(
+                "❌ Could not read image. Please try again."
+            )
+            return
+
+        slips = parse_slips(gemini_text)
+        if not slips:
+            logger.error(f"No slips parsed. Raw: {gemini_text}")
+            await update.message.reply_text(
+                "⚠️ Could not extract slip data. Please send a clearer photo."
+            )
+            return
+
+        data     = load_data()
+        mappings = load_name_mappings()
+        replies  = []
+
+        for idx, parsed in enumerate(slips, 1):
+            normalized_name = normalize_name(parsed['name'], mappings)
+            entry = {
+                "timestamp":       datetime.now().isoformat(),
+                "sender":          sender,
+                "chat_id":         chat_id,
+                "slip_no":         parsed['slip_no'],
+                "raw_name":        parsed['name'],
+                "normalized_name": normalized_name,
+                "amount":          parsed['amount'],
+                "volume":          parsed['volume'],
+                "date":            parsed['date'],
+                "type":            parsed['type'],
+                "product":         parsed['product'],
+                "island":          parsed['island'],
+                "employee":        parsed['employee'],
+            }
+            data.append(entry)
+
+            type_label   = "🔴 LOANED" if parsed['type'] == 'CREDIT' else "🟢 PAID"
+            volume_label = "N/A" if parsed['volume'] == 'N/A' else f"{parsed['volume']} L"
+            amount_label = f"Rs {parsed['amount']}" if parsed['amount'] != 'N/A' else 'N/A'
+            header       = f"📋 Slip {idx}/{len(slips)}" if len(slips) > 1 else "📋 Slip"
+
+            replies.append(
+                f"{header}\n"
+                f"🔢 Slip No: {parsed['slip_no']}\n"
+                f"👤 Name: {normalized_name}\n"
+                f"💰 Amount: {amount_label}\n"
+                f"⛽ Volume: {volume_label}\n"
+                f"🛢️ Product: {parsed['product']}\n"
+                f"📅 Date: {parsed['date']}\n"
+                f"📊 Type: {type_label}\n"
+                f"🏝️ Island: {parsed['island']}\n"
+                f"👷 Employee: {parsed['employee']}"
+            )
+
+        save_data(data)
+
+        full_msg = (
+            f"✅ {len(slips)} slip(s) recorded!\n\n" +
+            "\n─────────────────\n".join(replies) +
+            f"\n\n🕐 {datetime.now().strftime('%d-%m-%Y %H:%M')}"
+        )
+        if len(full_msg) > 4000:
+            for i in range(0, len(replies), 2):
+                chunk = "\n─────────────────\n".join(replies[i:i+2])
+                await update.message.reply_text(f"✅ Slips recorded:\n\n{chunk}")
+        else:
+            await update.message.reply_text(full_msg)
+
+    except Exception as e:
+        logger.error(f"Photo handler error: {e}")
+        await update.message.reply_text("❌ Error reading slip. Please try again.")
+
+# ─── Text / Command Handler ───────────────────────────────────────────────
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    text    = (update.message.text or '').strip()
+    cmd     = text.lower()
+
+    # ⭐ ADD NEW COMMANDS HERE
+    if cmd == '/status':
+        data        = load_data()
+        today_start = datetime.now().replace(hour=0,  minute=0,  second=0)
+        today_end   = datetime.now().replace(hour=23, minute=59, second=59)
+        today_data  = filter_data_by_date(data, today_start, today_end)
+        await update.message.reply_text(
+            f"📊 RCHPC Bot Status\n"
+            f"✅ Running fine\n"
+            f"📝 Slips today: {len(today_data)}\n"
+            f"📦 Total slips stored: {len(data)}\n"
+            f"🕕 Auto report at: 6:00 PM\n"
+            f"📅 Today: {datetime.now().strftime('%d-%m-%Y')}\n"
+            f"🕐 Time: {datetime.now().strftime('%H:%M')}\n"
+            f"💬 Chat ID: {chat_id}"
+        )
+
+    elif cmd == '/report':
+        data        = load_data()
+        today_start = datetime.now().replace(hour=0,  minute=0,  second=0)
+        today_end   = datetime.now().replace(hour=23, minute=59, second=59)
+        today_data  = filter_data_by_date(data, today_start, today_end)
+        await generate_excel(
+            context.bot, chat_id, today_data,
+            "Today", f"Today {datetime.now().strftime('%d-%m-%Y')}"
+        )
+
+    elif cmd == '/report7':
+        data   = load_data()
+        end    = datetime.now()
+        start  = end - timedelta(days=7)
+        slices = filter_data_by_date(data, start, end)
+        await generate_excel(
+            context.bot, chat_id, slices, "Last7Days",
+            f"{start.strftime('%d-%m-%Y')} to {end.strftime('%d-%m-%Y')}"
+        )
+
+    elif cmd.startswith('/report '):
+        parts = text.split()
+        try:
+            if len(parts) == 2:
+                from datetime import datetime as dt
+                date_from = dt.strptime(parts[1], '%d-%m-%Y')
+                date_to   = date_from.replace(hour=23, minute=59, second=59)
+                period, title = parts[1], parts[1].replace('-', '')
+            elif len(parts) == 3:
+                from datetime import datetime as dt
+                date_from = dt.strptime(parts[1], '%d-%m-%Y')
+                date_to   = dt.strptime(parts[2], '%d-%m-%Y').replace(
+                    hour=23, minute=59, second=59
+                )
+                period = f"{parts[1]} to {parts[2]}"
+                title  = f"{parts[1].replace('-','')}_{parts[2].replace('-','')}"
+            else:
+                raise ValueError()
+            data   = load_data()
+            slices = filter_data_by_date(data, date_from, date_to)
+            await generate_excel(context.bot, chat_id, slices, title, period)
+        except ValueError:
+            await update.message.reply_text(
+                "❌ Wrong format. Use:\n"
+                "/report → today\n"
+                "/report7 → last 7 days\n"
+                "/report 21-03-2026 → specific date\n"
+                "/report 21-03-2026 25-03-2026 → date range"
+            )
+
+    elif cmd == '/help':
+        await update.message.reply_text(
+            "📋 RCHPC Bot Commands\n\n"
+            "📸 Send a photo → reads all slips automatically\n\n"
+            "/status → bot status + today slip count\n"
+            "/report → today Excel report\n"
+            "/report7 → last 7 days\n"
+            "/report 21-03-2026 → specific date\n"
+            "/report 21-03-2026 25-03-2026 → date range\n"
+            "/help → this help message"
+        )
+
+# ─── Auto Daily Report ────────────────────────────────────────────────────
+async def daily_auto_report(bot, chat_id):
+    data        = load_data()
+    today_start = datetime.now().replace(hour=0,  minute=0,  second=0)
+    today_end   = datetime.now().replace(hour=23, minute=59, second=59)
+    today_data  = filter_data_by_date(data, today_start, today_end)
+    await generate_excel(
+        bot, chat_id, today_data,
+        "AutoReport", f"Today {datetime.now().strftime('%d-%m-%Y')}"
+    )
