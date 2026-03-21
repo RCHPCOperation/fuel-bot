@@ -406,9 +406,10 @@ def main():
     scheduler.start()
 
     app.run_polling(
-        drop_pending_updates=True,
-        allowed_updates=Update.ALL_TYPES,
-        stop_signals=[signal.SIGINT, signal.SIGTERM]
+    drop_pending_updates=True,
+    allowed_updates=Update.ALL_TYPES,
+    stop_signals=[signal.SIGINT, signal.SIGTERM],
+    close_loop=False
     )
 
 if __name__ == '__main__':
