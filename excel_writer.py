@@ -381,12 +381,16 @@ async def generate_excel(bot, chat_id, data, title, period_label):
         # ── Auto column width for all sheets ─────────────────────────────
         for sheet in [ws, ws2, ws3, ws4]:
             for col in sheet.columns:
+                # Skip merged cells — they don't have column_letter
+                real_cells = [c for c in col if hasattr(c, 'column_letter')]
+                if not real_cells:
+                    continue
                 w = max(
-                    (len(str(c.value or '')) for c in col),
+                    (len(str(c.value or '')) for c in real_cells),
                     default=10
                 )
                 sheet.column_dimensions[
-                    col[0].column_letter
+                    real_cells[0].column_letter
                 ].width = min(w + 4, 35)
 
         # Make comments column wider
@@ -440,4 +444,3 @@ async def generate_excel(bot, chat_id, data, title, period_label):
             chat_id=chat_id,
             text="❌ Error generating report."
         )
-
