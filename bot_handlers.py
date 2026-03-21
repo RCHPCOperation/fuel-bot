@@ -1,3 +1,9 @@
+from name_learner import (
+    handle_mapname, handle_names,
+    handle_forgetname, handle_mapping_excel,
+    handle_exportnames
+)
+
 # bot_handlers.py — Telegram message and command handlers
 # ⭐ EDIT THIS FILE to add new commands or change bot responses
 import logging
