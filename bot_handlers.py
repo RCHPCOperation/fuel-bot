@@ -57,6 +57,10 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         for idx, parsed in enumerate(slips, 1):
             normalized_name = normalize_name(parsed.get('customer_name', 'N/A'), mappings)
+
+            # Determine total volume (diesel or petrol, whichever is filled)
+            total_vol = parsed.get('diesel_vol', 0.0) or parsed.get('petrol_vol', 0.0)
+
             entry = {
                 "timestamp":       datetime.now().isoformat(),
                 "sender":          sender,
@@ -64,20 +68,23 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "slip_no":         parsed['slip_no'],
                 "raw_name":        parsed.get('customer_name', 'N/A'),
                 "normalized_name": normalized_name,
-                "amount":          parsed['total_amount'],
-                "volume":          parsed['diesel_vol'] if parsed['product'] != 'PETROL' else parsed['petrol_vol'],
+                "total_amount":    parsed.get('total_amount', 0.0),
+                "diesel_amount":   parsed.get('diesel_amount', 0.0),
+                "petrol_amount":   parsed.get('petrol_amount', 0.0),
+                "diesel_vol":      parsed.get('diesel_vol', 0.0),
+                "petrol_vol":      parsed.get('petrol_vol', 0.0),
                 "date":            parsed['date'],
                 "type":            parsed['type'],
-                "product":         parsed['product'],
-                "island":          parsed.get('nozzle_no', 'N/A'),
-                "employee":        parsed.get('employee_name', 'N/A'),
+                "product":         parsed.get('product', 'N/A'),
+                "nozzle_no":       parsed.get('nozzle_no', 'N/A'),
+                "employee_name":   parsed.get('employee_name', 'N/A'),
             }
             data.append(entry)
 
             type_label   = "🔴 LOANED" if parsed['type'] == 'CREDIT' else "🟢 PAID"
-            vol = parsed['diesel_vol'] if parsed['product'] != 'PETROL' else parsed['petrol_vol']
-            volume_label = "N/A" if vol == 0.0 else f"{vol} L"
-            amount_label = f"Rs {parsed['total_amount']}" if parsed['total_amount'] != 0.0 else 'N/A'
+            volume_label = f"{total_vol} L" if total_vol else "N/A"
+            total_amt    = parsed.get('total_amount', 0.0)
+            amount_label = f"Rs {total_amt}" if total_amt else 'N/A'
             header       = f"📋 Slip {idx}/{len(slips)}" if len(slips) > 1 else "📋 Slip"
 
             replies.append(
@@ -86,11 +93,11 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"👤 Name: {normalized_name}\n"
                 f"💰 Amount: {amount_label}\n"
                 f"⛽ Volume: {volume_label}\n"
-                f"🛢️ Product: {parsed['product']}\n"
+                f"🛢️ Product: {parsed.get('product', 'N/A')}\n"
                 f"📅 Date: {parsed['date']}\n"
                 f"📊 Type: {type_label}\n"
-                f"🏝️ Island: {parsed['island']}\n"
-                f"👷 Employee: {parsed['employee']}"
+                f"🔧 Nozzle: {parsed.get('nozzle_no', 'N/A')}\n"
+                f"👷 Employee: {parsed.get('employee_name', 'N/A')}"
             )
 
         save_data(data)
