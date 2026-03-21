@@ -186,15 +186,23 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif cmd == '/help':
         await update.message.reply_text(
             "📋 RCHPC Bot Commands\n\n"
-            "📸 Send a photo → reads all slips automatically\n\n"
-            "/status → bot status + today slip count\n"
+            "📸 Send a photo → reads all slips\n\n"
+            "─── Reports ───\n"
             "/report → today Excel report\n"
             "/report7 → last 7 days\n"
             "/report 21-03-2026 → specific date\n"
-            "/report 21-03-2026 25-03-2026 → date range\n"
-            "/help → this help message"
+            "/report 21-03-2026 25-03-2026 → date range\n\n"
+            "─── Name Learning ───\n"
+            "/mapname Gurpeet → Gurpreet Panchvari\n"
+            "/names → see all learned names\n"
+            "/forgetname Gurpeet → remove a mapping\n"
+            "/exportnames → download all mappings as Excel\n"
+            "📎 Upload Excel → bulk import name mappings\n\n"
+            "─── Info ───\n"
+            "/status → bot status\n"
+            "/help → this help"
         )
-
+        
     elif cmd.startswith('/mapname'):
         await handle_mapname(update, context)
 
