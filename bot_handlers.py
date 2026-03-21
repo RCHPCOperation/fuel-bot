@@ -195,6 +195,18 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "/help → this help message"
         )
 
+    elif cmd.startswith('/mapname'):
+        await handle_mapname(update, context)
+
+    elif cmd == '/names':
+        await handle_names(update, context)
+
+    elif cmd.startswith('/forgetname'):
+        await handle_forgetname(update, context)
+
+    elif cmd == '/exportnames':
+        await handle_exportnames(update, context)
+
 # ─── Auto Daily Report ────────────────────────────────────────────────────
 async def daily_auto_report(bot, chat_id):
     data        = load_data()
