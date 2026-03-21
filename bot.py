@@ -7,6 +7,7 @@ import base64
 import re
 import json
 import io
+import asyncio
 from datetime import datetime
 
 import google.generativeai as genai
@@ -47,17 +48,15 @@ if not GEMINI_API_KEY:
     sys.exit(1)
 
 # ─── Gemini Setup ────────────────────────────────────────────────────────────
-import google.generativeai as genai
 genai.configure(api_key=GEMINI_API_KEY)
 
-# Auto-select best available model
 def get_model():
     try:
-        available = [m.name for m in genai.list_models() 
-                    if 'generateContent' in m.supported_generation_methods]
+        available = [
+            m.name for m in genai.list_models()
+            if 'generateContent' in m.supported_generation_methods
+        ]
         logger.info(f"Available models: {available}")
-        
-        # Prefer these models in order
         preferred = [
             'gemini-2.5-flash',
             'gemini-1.5-flash',
@@ -68,15 +67,11 @@ def get_model():
                 if pref in av:
                     logger.info(f"Selected model: {av}")
                     return genai.GenerativeModel(av)
-        
-        # Use first available
         if available:
             logger.info(f"Using first available: {available[0]}")
             return genai.GenerativeModel(available[0])
-            
     except Exception as e:
         logger.error(f"Model error: {e}")
-    
     return genai.GenerativeModel('gemini-1.5-flash')
 
 model = get_model()
@@ -107,63 +102,116 @@ def save_name_mappings(mappings):
         json.dump(mappings, f, ensure_ascii=False, indent=2)
 
 def normalize_name(raw_name, mappings):
-    if not raw_name or raw_name.lower() in ('none', 'unknown', ''):
+    if not raw_name or raw_name.strip().lower() in ('none', 'unknown', ''):
         return "Unknown"
+
     raw_name = raw_name.strip()
-    if raw_name in mappings:
-        return mappings[raw_name]
+
+    # Remove noise words in Hindi and English
+    noise_words = [
+        'village', 'gram', 'nagar', 'mohalla', 'ward',
+        'gali', 'road', 'near', 'wala', 'wali',
+        'वाला', 'वाली', 'गाँव', 'ग्राम', 'नगर',
+        'मोहल्ला', 'रोड', 'गली', 'निवासी', 'पुत्र',
+        's/o', 'w/o', 'r/o', 'son', 'wife'
+    ]
+    clean_name = raw_name
+    for word in noise_words:
+        clean_name = re.sub(word, '', clean_name, flags=re.IGNORECASE).strip()
+    clean_name = ' '.join(clean_name.split())
+
+    # Title case for English names only
+    is_hindi = any('\u0900' <= c <= '\u097F' for c in clean_name)
+    if not is_hindi:
+        clean_name = clean_name.title()
+
+    logger.info(f"Normalizing: '{raw_name}' → cleaned: '{clean_name}'")
+
+    # Exact match
+    if clean_name in mappings:
+        return mappings[clean_name]
+
+    # Case-insensitive exact match
+    for existing in mappings:
+        if existing.lower() == clean_name.lower():
+            mappings[clean_name] = mappings[existing]
+            save_name_mappings(mappings)
+            return mappings[existing]
+
+    # Fuzzy match
     canonical_names = list(set(mappings.values()))
     if canonical_names:
-        match = process.extractOne(
-            raw_name, canonical_names, scorer=fuzz.token_sort_ratio
+        match1 = process.extractOne(
+            clean_name, canonical_names, scorer=fuzz.token_sort_ratio
         )
-        if match and match[1] >= 80:
-            mappings[raw_name] = match[0]
+        match2 = process.extractOne(
+            clean_name, canonical_names, scorer=fuzz.partial_ratio
+        )
+        best_match = None
+        best_score = 0
+        if match1 and match1[1] > best_score:
+            best_match, best_score = match1[0], match1[1]
+        if match2 and match2[1] > best_score:
+            best_match, best_score = match2[0], match2[1]
+
+        threshold = 70 if is_hindi else 78
+        if best_match and best_score >= threshold:
+            logger.info(
+                f"Fuzzy matched '{clean_name}' → '{best_match}' ({best_score}%)"
+            )
+            mappings[raw_name]   = best_match
+            mappings[clean_name] = best_match
             save_name_mappings(mappings)
-            return match[0]
-    mappings[raw_name] = raw_name
+            return best_match
+
+    # New unique name
+    mappings[clean_name] = clean_name
     save_name_mappings(mappings)
-    return raw_name
+    logger.info(f"New name added: '{clean_name}'")
+    return clean_name
 
 # ─── Gemini Image Reader ─────────────────────────────────────────────────────
 async def read_slip_with_gemini(image_bytes: bytes):
     try:
-        # Enhance image
         img = Image.open(io.BytesIO(image_bytes)).convert('RGB')
         if img.width < 800:
             ratio = 800 / img.width
-            img = img.resize(
-                (800, int(img.height * ratio)), Image.LANCZOS
-            )
+            img = img.resize((800, int(img.height * ratio)), Image.LANCZOS)
         buf = io.BytesIO()
         img.save(buf, format='JPEG', quality=95)
         image_data = base64.standard_b64encode(buf.getvalue()).decode('utf-8')
 
         prompt = """You are an AI reading a fuel station slip.
 The slip may be handwritten, printed, or a photo of a note.
-It may be in Hindi, English, or mixed.
+It may be in Hindi, English, or mixed language.
 
 Read ALL text in the image carefully and extract:
-1. NAME     - customer name (ignore address/village)
-2. AMOUNT   - money amount in rupees (numbers only)
-3. VOLUME   - fuel in litres (numbers only)
-4. DATE     - any date found
-5. TYPE     - CREDIT if customer took fuel on credit (उधार)
-              DEBIT if customer is paying back (जमा/payment)
+1. NAME      - customer name only (Hindi or English).
+               Remove any address, village, relationship words like s/o, w/o, r/o.
+               Keep ONLY the person's name.
+2. AMOUNT    - money amount in rupees (numbers only)
+3. VOLUME    - fuel in litres (numbers only).
+               If this is a payment slip with no fuel volume, write N/A
+4. DATE      - any date found on the slip
+5. TYPE      - CREDIT if customer took fuel on credit (उधार/loan)
+               DEBIT if customer is paying back (जमा/payment)
+6. ISLAND    - island number or pump number if visible (1/2/3/4), else write UNKNOWN
+7. EMPLOYEE  - employee name if written on slip, else write UNKNOWN
 
 Reply ONLY in this exact format, nothing else:
 NAME: <value>
 AMOUNT: <value>
-VOLUME: <value>
+VOLUME: <value or N/A>
 DATE: <value>
-TYPE: <CREDIT or DEBIT>"""
+TYPE: <CREDIT or DEBIT>
+ISLAND: <number or UNKNOWN>
+EMPLOYEE: <name or UNKNOWN>"""
 
         response = model.generate_content([
             prompt,
             {"mime_type": "image/jpeg", "data": image_data}
         ])
         logger.info(f"Gemini raw response:\n{response.text}")
-        # Try to check if response is empty
         if not response.text or len(response.text.strip()) == 0:
             logger.error("Gemini returned empty response!")
             return None
@@ -175,8 +223,9 @@ TYPE: <CREDIT or DEBIT>"""
 # ─── Parse Gemini Response ───────────────────────────────────────────────────
 def parse_gemini_response(text):
     result = {
-        "name": None, "amount": None,
-        "volume": None, "date": None, "type": None
+        "name": None, "amount": None, "volume": None,
+        "date": None, "type": None,
+        "island": "UNKNOWN", "employee": "UNKNOWN"
     }
     if not text:
         return result
@@ -186,19 +235,29 @@ def parse_gemini_response(text):
         key, _, value = line.partition(':')
         key   = key.strip().upper()
         value = value.strip()
-        if 'NAME'   in key:
+        if 'NAME'     in key:
             result['name'] = value
-        elif 'AMOUNT' in key:
+        elif 'AMOUNT'   in key:
             nums = re.findall(r'[\d.]+', value)
             result['amount'] = float(nums[0]) if nums else None
-        elif 'VOLUME' in key:
-            nums = re.findall(r'[\d.]+', value)
-            result['volume'] = float(nums[0]) if nums else None
-        elif 'DATE'  in key:
+        elif 'VOLUME'   in key:
+            if 'N/A' in value.upper():
+                result['volume'] = 'N/A'
+            else:
+                nums = re.findall(r'[\d.]+', value)
+                result['volume'] = float(nums[0]) if nums else None
+        elif 'DATE'     in key:
             result['date'] = value
-        elif 'TYPE'  in key:
+        elif 'TYPE'     in key:
             result['type'] = (
                 'CREDIT' if 'CREDIT' in value.upper() else 'DEBIT'
+            )
+        elif 'ISLAND'   in key:
+            nums = re.findall(r'\d+', value)
+            result['island'] = nums[0] if nums else 'UNKNOWN'
+        elif 'EMPLOYEE' in key:
+            result['employee'] = (
+                value if value.upper() != 'UNKNOWN' else 'UNKNOWN'
             )
     return result
 
@@ -215,7 +274,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     try:
-        photo     = update.message.photo[-1]
+        photo      = update.message.photo[-1]
         photo_file = await context.bot.get_file(photo.file_id)
         img_bytes  = await photo_file.download_as_bytearray()
 
@@ -237,19 +296,24 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "volume":          parsed['volume'],
             "date":            parsed['date'],
             "type":            parsed['type'],
+            "island":          parsed['island'],
+            "employee":        parsed['employee'],
         }
         data = load_data()
         data.append(entry)
         save_data(data)
 
-        type_label = "🔴 CREDIT" if parsed['type'] == 'CREDIT' else "🟢 PAYMENT"
+        type_label   = "🔴 LOANED" if parsed['type'] == 'CREDIT' else "🟢 PAID"
+        volume_label = "N/A" if parsed['volume'] == 'N/A' else f"{parsed['volume']} L"
         await update.message.reply_text(
             f"✅ Slip recorded!\n\n"
             f"👤 Name: {normalized_name}\n"
             f"💰 Amount: ₹{parsed['amount']}\n"
-            f"⛽ Volume: {parsed['volume']} L\n"
+            f"⛽ Volume: {volume_label}\n"
             f"📅 Date: {parsed['date']}\n"
-            f"📊 Type: {type_label}"
+            f"📊 Type: {type_label}\n"
+            f"🏝️ Island: {parsed['island']}\n"
+            f"👷 Employee: {parsed['employee']}"
         )
 
     except Exception as e:
@@ -280,7 +344,8 @@ async def generate_daily_excel(bot, chat_id):
         headers = [
             "#", "Customer Name", "Raw Name",
             "Amount (₹)", "Volume (L)", "Date",
-            "Type", "Recorded By", "Time"
+            "Transaction", "Island", "Employee",
+            "Recorded By", "Time"
         ]
         for col, h in enumerate(headers, 1):
             c = ws.cell(row=1, column=col, value=h)
@@ -290,25 +355,31 @@ async def generate_daily_excel(bot, chat_id):
         summary = {}
         for e in data:
             n = e.get('normalized_name', 'Unknown')
-            summary.setdefault(n, {'credit': 0, 'debit': 0})
+            summary.setdefault(n, {'loaned': 0, 'paid': 0})
             amt = e.get('amount') or 0
             if e.get('type') == 'CREDIT':
-                summary[n]['credit'] += amt
+                summary[n]['loaned'] += amt
             else:
-                summary[n]['debit'] += amt
+                summary[n]['paid'] += amt
 
         # Data rows
         for i, e in enumerate(data, 2):
-            color = "FFE6E6" if e.get('type') == 'CREDIT' else "E6FFE6"
-            fill  = PatternFill("solid", fgColor=color)
+            t             = e.get('type', 'CREDIT')
+            color         = "FFE6E6" if t == 'CREDIT' else "E6FFE6"
+            fill          = PatternFill("solid", fgColor=color)
+            trans_label   = 'LOANED' if t == 'CREDIT' else 'PAID'
+            volume_val    = 'N/A' if t == 'DEBIT' else e.get('volume', '')
+
             for col, val in enumerate([
                 i - 1,
                 e.get('normalized_name', ''),
                 e.get('raw_name', ''),
                 e.get('amount', ''),
-                e.get('volume', ''),
+                volume_val,
                 e.get('date', ''),
-                e.get('type', ''),
+                trans_label,
+                e.get('island', 'UNKNOWN'),
+                e.get('employee', 'UNKNOWN'),
                 e.get('sender', ''),
                 (e.get('timestamp') or '')[:16],
             ], 1):
@@ -318,19 +389,27 @@ async def generate_daily_excel(bot, chat_id):
 
         # Summary sheet
         ws2 = wb.create_sheet("Customer Summary")
-        for col, h in enumerate(
-            ["Customer", "Total Credit ₹", "Total Payment ₹", "Outstanding ₹"], 1
-        ):
-            ws2.cell(row=1, column=col, value=h).font = Font(bold=True)
+        sum_headers = [
+            "Customer Name", "Total Loaned (₹)",
+            "Total Paid (₹)", "Outstanding (₹)"
+        ]
+        for col, h in enumerate(sum_headers, 1):
+            c = ws2.cell(row=1, column=col, value=h)
+            c.font      = Font(bold=True, color="FFFFFF")
+            c.fill      = PatternFill("solid", fgColor="1F4E79")
+            c.alignment = ctr
 
         for i, (name, amt) in enumerate(summary.items(), 2):
-            outstanding = amt['credit'] - amt['debit']
+            outstanding = amt['loaned'] - amt['paid']
             ws2.cell(row=i, column=1, value=name)
-            ws2.cell(row=i, column=2, value=amt['credit'])
-            ws2.cell(row=i, column=3, value=amt['debit'])
+            ws2.cell(row=i, column=2, value=amt['loaned'])
+            ws2.cell(row=i, column=3, value=amt['paid'])
             c = ws2.cell(row=i, column=4, value=outstanding)
+            c.alignment = ctr
             if outstanding > 0:
                 c.fill = PatternFill("solid", fgColor="FFE6E6")
+            elif outstanding == 0:
+                c.fill = PatternFill("solid", fgColor="E6FFE6")
 
         # Auto column width
         for sheet in [ws, ws2]:
@@ -370,10 +449,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif text == '/status':
         data = load_data()
         await update.message.reply_text(
-            f"📊 Bot Status\n"
+            f"📊 RCHPC Bot Status\n"
             f"✅ Running fine\n"
             f"📝 Slips today: {len(data)}\n"
-            f"🕕 Daily report at: 6:00 PM\n"
+            f"🕕 Auto report at: 6:00 PM\n"
             f"💬 Chat ID: {chat_id}"
         )
 
@@ -405,7 +484,6 @@ def main():
         )
     scheduler.start()
 
-    import asyncio
     async def run():
         async with app:
             await app.bot.delete_webhook(drop_pending_updates=True)
