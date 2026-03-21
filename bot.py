@@ -52,22 +52,31 @@ genai.configure(api_key=GEMINI_API_KEY)
 
 # Auto-select best available model
 def get_model():
-    preferred = [
-        'gemini-1.5-flash',
-        'gemini-1.5-pro',
-        'gemini-pro-vision',
-        'gemini-2.0-flash',
-    ]
     try:
-        available = [m.name for m in genai.list_models()]
-        logger.info(f"Available Gemini models: {available}")
-        for name in preferred:
+        available = [m.name for m in genai.list_models() 
+                    if 'generateContent' in m.supported_generation_methods]
+        logger.info(f"Available models: {available}")
+        
+        # Prefer these models in order
+        preferred = [
+            'gemini-2.5-flash',
+            'gemini-1.5-flash',
+            'gemini-1.0-pro-vision',
+        ]
+        for pref in preferred:
             for av in available:
-                if name in av:
-                    logger.info(f"Using model: {av}")
+                if pref in av:
+                    logger.info(f"Selected model: {av}")
                     return genai.GenerativeModel(av)
+        
+        # Use first available
+        if available:
+            logger.info(f"Using first available: {available[0]}")
+            return genai.GenerativeModel(available[0])
+            
     except Exception as e:
-        logger.error(f"Model listing error: {e}")
+        logger.error(f"Model error: {e}")
+    
     return genai.GenerativeModel('gemini-1.5-flash')
 
 model = get_model()
